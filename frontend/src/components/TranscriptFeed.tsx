@@ -30,7 +30,7 @@ export default function TranscriptFeed({
 
   return (
     <section className="flex min-h-[360px] flex-col bg-ink lg:h-full lg:min-h-0">
-      <div className="border-b border-line px-5 py-3">
+      <div className="border-b border-line px-5 py-3 lg:px-4 lg:py-2">
         <p className="font-mono text-sm tracking-[0.22em] text-amber">LIVE TRANSCRIPT</p>
       </div>
       <div ref={listRef} className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">

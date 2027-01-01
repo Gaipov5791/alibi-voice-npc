@@ -55,7 +55,10 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
   const [outcome, setOutcome] = useState<"confessed" | "hung_up" | null>(null);
+  const [playerEndedCall, setPlayerEndedCall] = useState(false);
   const [callStartedAt, setCallStartedAt] = useState<number | null>(null);
+  const [dashboardSecret, setDashboardSecret] = useState("");
+  const [attachedInbound, setAttachedInbound] = useState(false);
   const playerHangup = useRef(false);
 
   const localVoice = useLocalVoice();
@@ -164,7 +167,7 @@ export default function App() {
     [applyState, localVoice, twilioCall],
   );
 
-  useDashboardSocket(sessionId, onDashboardEvent);
+  useDashboardSocket(sessionId, onDashboardEvent, attachedInbound ? dashboardSecret : null);
 
   const resetDesk = useCallback(() => {
     playerHangup.current = false;
@@ -176,6 +179,8 @@ export default function App() {
     setDraft("");
     setInCall(false);
     setOutcome(null);
+    setPlayerEndedCall(false);
+    setAttachedInbound(false);
     setError(null);
     setBusy(false);
     setCallStartedAt(null);
@@ -185,6 +190,8 @@ export default function App() {
     setBusy(true);
     setError(null);
     playerHangup.current = false;
+    setPlayerEndedCall(false);
+    setAttachedInbound(false);
     try {
       await localVoice.unlockAudio();
       playRing();
@@ -226,6 +233,7 @@ export default function App() {
       twilioCall.disconnect();
     }
     setInCall(false);
+    setPlayerEndedCall(true);
     setOutcome("hung_up");
     setState((current) =>
       current
@@ -241,8 +249,18 @@ export default function App() {
 
   const attachLatest = useCallback(async () => {
     setError(null);
+    const secret = dashboardSecret.trim();
+    if (!secret) {
+      setError("Enter the dashboard secret to attach a live call");
+      return;
+    }
     try {
-      const response = await fetch("/api/sessions/latest");
+      const response = await fetch("/api/sessions/latest", {
+        headers: { "X-Dashboard-Secret": secret },
+      });
+      if (response.status === 401 || response.status === 503) {
+        throw new Error("Dashboard secret was rejected");
+      }
       if (!response.ok) {
         throw new Error("No live inbound call yet");
       }
@@ -253,6 +271,7 @@ export default function App() {
       };
       setCaseFile(payload.case);
       setSessionId(payload.session_id);
+      setAttachedInbound(true);
       applyState(payload.state);
       setInCall(payload.state.status === "active");
       setCallStartedAt(payload.state.started_at);
@@ -260,7 +279,7 @@ export default function App() {
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not attach the live call");
     }
-  }, [applyState]);
+  }, [applyState, dashboardSecret]);
 
   const sendDraft = useCallback(() => {
     const text = draft.trim();
@@ -278,13 +297,17 @@ export default function App() {
         localVoice.send({ type: "present_evidence", clue_id: clueId });
         return;
       }
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (attachedInbound && dashboardSecret.trim()) {
+        headers["X-Dashboard-Secret"] = dashboardSecret.trim();
+      }
       void fetch(`/api/sessions/${sessionId}/present`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({ clue_id: clueId }),
       }).catch(() => setError("Could not present that clue on the live call."));
     },
-    [inCall, localVoice, mode, sessionId],
+    [attachedInbound, dashboardSecret, inCall, localVoice, mode, sessionId],
   );
 
   const durationLabel = useMemo(
@@ -294,16 +317,20 @@ export default function App() {
 
   const suspect = caseFile?.suspect;
   const marcusSpeaking = mode === "local" ? localVoice.speaking : false;
+  const micReady =
+    mode === "local" ? localVoice.listening && localVoice.micAvailable : twilioCall.connected;
   const micStatus: MicStatus = !inCall
     ? "Idle"
     : marcusSpeaking
       ? "Marcus is speaking"
-      : "Listening";
+      : micReady
+        ? "Listening"
+        : "Idle";
   const showBriefing = !inCall && transcript.length === 0 && !outcome;
 
   return (
     <div className="relative flex h-screen flex-col overflow-hidden text-paper">
-      <header className="flex flex-col gap-3 border-b border-line bg-panel px-4 py-3 lg:flex-row lg:items-center lg:justify-between">
+      <header className="flex flex-col gap-3 border-b border-line bg-panel px-4 py-3 lg:flex-row lg:items-center lg:justify-between lg:gap-2 lg:py-2">
         <div>
           <p className="font-mono text-sm tracking-[0.22em] text-amber">ALIBI DESK</p>
           <h1 className="text-lg">{caseFile?.title ?? "Case #01: The Midnight Gallery Theft"}</h1>
@@ -332,13 +359,22 @@ export default function App() {
             <div className="font-mono text-sm text-mute">{health.phone_number}</div>
           ) : null}
           {mode === "twilio" ? (
-            <button
-              type="button"
-              onClick={() => void attachLatest()}
-              className="border border-line px-3 py-2 font-mono text-sm uppercase tracking-[0.12em] text-mute"
-            >
-              Attach Live Call
-            </button>
+            <>
+              <input
+                type="password"
+                value={dashboardSecret}
+                onChange={(event) => setDashboardSecret(event.target.value)}
+                placeholder="Dashboard secret"
+                className="border border-line bg-ink px-3 py-2 font-mono text-sm text-paper outline-none placeholder:text-mute"
+              />
+              <button
+                type="button"
+                onClick={() => void attachLatest()}
+                className="border border-line px-3 py-2 font-mono text-sm uppercase tracking-[0.12em] text-mute"
+              >
+                Attach Live Call
+              </button>
+            </>
           ) : null}
           {inCall ? (
             <button
@@ -424,6 +460,7 @@ export default function App() {
       {outcome ? (
         <OutcomeModal
           outcome={outcome}
+          playerEnded={playerEndedCall}
           summary={state?.outcome_summary || "The interrogation has ended."}
           liesCaught={state?.caught_clues.length ?? 0}
           durationLabel={durationLabel}

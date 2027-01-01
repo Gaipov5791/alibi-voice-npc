@@ -20,6 +20,7 @@ TWILIO_PHONE_NUMBER = os.getenv("TWILIO_PHONE_NUMBER", "").strip()
 PUBLIC_HOST = os.getenv("PUBLIC_HOST", "").strip()
 TTS_VOICE = os.getenv("TTS_VOICE", "en-US-GuyNeural").strip() or "en-US-GuyNeural"
 TTS_MAX_CHARS = 1000
+DASHBOARD_SECRET = os.getenv("DASHBOARD_SECRET", "").strip()
 
 CORS_ORIGINS = [
     origin.strip()

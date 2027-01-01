@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import time
 from typing import Any
@@ -37,6 +38,30 @@ def get_session(session_id: str) -> InterrogationSession:
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
     return session
+
+
+def inbound_session(session: InterrogationSession) -> bool:
+    return session.source == "twilio-pstn"
+
+
+def dashboard_secret_matches(provided: str | None) -> bool:
+    expected = config.DASHBOARD_SECRET
+    candidate = (provided or "").strip()
+    if not expected or not candidate or len(candidate) != len(expected):
+        return False
+    return hmac.compare_digest(candidate, expected)
+
+
+def require_dashboard_secret(request: Request) -> None:
+    if not config.DASHBOARD_SECRET:
+        raise HTTPException(status_code=503, detail="Dashboard secret is not configured")
+    if not dashboard_secret_matches(request.headers.get("x-dashboard-secret")):
+        raise HTTPException(status_code=401, detail="Invalid dashboard secret")
+
+
+def require_inbound_access(request: Request, session: InterrogationSession) -> None:
+    if inbound_session(session):
+        require_dashboard_secret(request)
 
 
 def session_lock(session_id: str) -> asyncio.Lock:
@@ -173,7 +198,8 @@ def latest_inbound_session() -> InterrogationSession | None:
 
 
 @app.get("/api/sessions/latest")
-async def latest_session() -> dict[str, Any]:
+async def latest_session(request: Request) -> dict[str, Any]:
+    require_dashboard_secret(request)
     session = latest_inbound_session()
     if session is None:
         raise HTTPException(status_code=404, detail="No live inbound call yet")
@@ -185,8 +211,9 @@ async def latest_session() -> dict[str, Any]:
 
 
 @app.get("/api/sessions/{session_id}")
-async def read_session(session_id: str) -> dict[str, Any]:
+async def read_session(session_id: str, request: Request) -> dict[str, Any]:
     session = get_session(session_id)
+    require_inbound_access(request, session)
     return {
         "session_id": session.session_id,
         "case": engine.public_case().model_dump(),
@@ -200,8 +227,9 @@ async def read_case() -> dict[str, Any]:
 
 
 @app.post("/api/sessions/{session_id}/present")
-async def present_clue(session_id: str, payload: dict[str, str]) -> dict[str, Any]:
+async def present_clue(session_id: str, payload: dict[str, str], request: Request) -> dict[str, Any]:
     session = get_session(session_id)
+    require_inbound_access(request, session)
     clue_id = str(payload.get("clue_id") or "")
     async with session_lock(session_id):
         session.generation_id += 1
@@ -221,6 +249,11 @@ async def dashboard_ws(websocket: WebSocket, session_id: str) -> None:
     session = sessions.get(session_id)
     if session is None:
         await websocket.close(code=4404)
+        return
+    if inbound_session(session) and not dashboard_secret_matches(
+        websocket.query_params.get("dashboard_secret")
+    ):
+        await websocket.close(code=4403)
         return
     await websocket.accept()
     dashboard_clients.setdefault(session_id, set()).add(websocket)
@@ -244,6 +277,9 @@ async def local_ws(websocket: WebSocket, session_id: str) -> None:
     session = sessions.get(session_id)
     if session is None:
         await websocket.close(code=4404)
+        return
+    if inbound_session(session):
+        await websocket.close(code=4403)
         return
     await websocket.accept()
     try:
@@ -338,11 +374,12 @@ async def local_ws(websocket: WebSocket, session_id: str) -> None:
 
 
 @app.get("/twilio/token")
-async def twilio_token(session_id: str) -> dict[str, str]:
+async def twilio_token(session_id: str, request: Request) -> dict[str, str]:
     if not config.twilio_ready():
         raise HTTPException(status_code=503, detail="Twilio is not configured")
     if session_id not in sessions:
         raise HTTPException(status_code=404, detail="Session not found")
+    require_inbound_access(request, sessions[session_id])
     identity = f"detective-{session_id[:8]}"
     return {"token": twilio_handler.create_voice_token(identity), "identity": identity}
 

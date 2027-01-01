@@ -22,6 +22,16 @@ export function useLocalVoice() {
   const [speaking, setSpeaking] = useState(false);
   const [micAvailable, setMicAvailable] = useState(false);
 
+  const getAudio = useCallback(() => {
+    if (!audioRef.current) {
+      const audio = new Audio();
+      audio.preload = "auto";
+      audio.setAttribute("playsinline", "true");
+      audioRef.current = audio;
+    }
+    return audioRef.current;
+  }, []);
+
   const revokeAudioUrl = useCallback(() => {
     if (audioUrlRef.current) {
       URL.revokeObjectURL(audioUrlRef.current);
@@ -37,27 +47,28 @@ export function useLocalVoice() {
     if (audio) {
       audio.pause();
       audio.removeAttribute("src");
-      audio.load();
-      audioRef.current = null;
     }
     revokeAudioUrl();
     setSpeaking(false);
   }, [revokeAudioUrl]);
 
   const unlockAudio = useCallback(async () => {
+    const audio = getAudio();
     if (unlockedRef.current) {
       return;
     }
     try {
-      const unlocker = new Audio(SILENT_WAV);
-      unlocker.volume = 0;
-      await unlocker.play();
-      unlocker.pause();
+      audio.src = SILENT_WAV;
+      audio.volume = 0.01;
+      await audio.play();
+      audio.pause();
+      audio.currentTime = 0;
+      audio.volume = 1;
       unlockedRef.current = true;
     } catch {
-      // The next reply can still try to play; browsers differ on autoplay.
+      audio.volume = 1;
     }
-  }, []);
+  }, [getAudio]);
 
   const speak = useCallback(
     (text: string) => {
@@ -86,25 +97,25 @@ export function useLocalVoice() {
           }
           const url = URL.createObjectURL(blob);
           audioUrlRef.current = url;
-          const audio = new Audio(url);
-          audioRef.current = audio;
+          const audio = getAudio();
           audio.onplay = () => {
             if (token === speakTokenRef.current) {
               setSpeaking(true);
             }
           };
           audio.onended = () => {
-            if (audioRef.current === audio) {
+            if (token === speakTokenRef.current) {
               setSpeaking(false);
               revokeAudioUrl();
-              audioRef.current = null;
             }
           };
           audio.onerror = () => {
-            if (audioRef.current === audio) {
+            if (token === speakTokenRef.current) {
               setSpeaking(false);
             }
           };
+          audio.src = url;
+          audio.volume = 1;
           await audio.play();
         } catch {
           if (token === speakTokenRef.current) {
@@ -113,7 +124,7 @@ export function useLocalVoice() {
         }
       })();
     },
-    [revokeAudioUrl, stopSpeaking],
+    [getAudio, revokeAudioUrl, stopSpeaking],
   );
 
   speakCallback.current = speak;
@@ -125,6 +136,12 @@ export function useLocalVoice() {
     }
   }, []);
 
+  const failListening = useCallback(() => {
+    listeningRef.current = false;
+    setListening(false);
+    setMicAvailable(false);
+  }, []);
+
   const stopListening = useCallback(() => {
     listeningRef.current = false;
     setListening(false);
@@ -134,7 +151,7 @@ export function useLocalVoice() {
   const startListening = useCallback(() => {
     const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!Recognition) {
-      setMicAvailable(false);
+      failListening();
       return;
     }
     setMicAvailable(true);
@@ -159,20 +176,30 @@ export function useLocalVoice() {
         send({ type: "user_utterance", text: cleaned });
       }
     };
+    recognition.onerror = (event) => {
+      if (event.error === "no-speech" || event.error === "aborted") {
+        return;
+      }
+      failListening();
+    };
     recognition.onend = () => {
       if (listeningRef.current) {
         try {
           recognition.start();
         } catch {
-          // Chrome throws if start is called too quickly.
+          failListening();
         }
       }
     };
     recognitionRef.current = recognition;
     listeningRef.current = true;
     setListening(true);
-    recognition.start();
-  }, [send, stopSpeaking]);
+    try {
+      recognition.start();
+    } catch {
+      failListening();
+    }
+  }, [failListening, send, stopSpeaking]);
 
   const connect = useCallback(
     (sessionId: string) =>
@@ -205,8 +232,9 @@ export function useLocalVoice() {
   useEffect(() => {
     const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     setMicAvailable(Boolean(Recognition));
+    getAudio();
     return () => disconnect();
-  }, [disconnect]);
+  }, [disconnect, getAudio]);
 
   return {
     connect,
