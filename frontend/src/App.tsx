@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Phone, PhoneOff } from "lucide-react";
+import CaseBriefing from "./components/CaseBriefing";
 import EvidenceDossier from "./components/EvidenceDossier";
 import OutcomeModal from "./components/OutcomeModal";
-import SuspectPanel from "./components/SuspectPanel";
+import SuspectPanel, { type MicStatus } from "./components/SuspectPanel";
 import TranscriptFeed from "./components/TranscriptFeed";
 import { useDashboardSocket } from "./hooks/useDashboardSocket";
 import { useLocalVoice } from "./hooks/useLocalVoice";
@@ -72,6 +73,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    window.scrollTo(0, 0);
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
@@ -224,6 +226,17 @@ export default function App() {
       twilioCall.disconnect();
     }
     setInCall(false);
+    setOutcome("hung_up");
+    setState((current) =>
+      current
+        ? {
+            ...current,
+            status: "hung_up",
+            ended_at: current.ended_at ?? Date.now() / 1000,
+            outcome_summary: current.outcome_summary || "The detective ended the call.",
+          }
+        : current,
+    );
   }, [localVoice, mode, twilioCall]);
 
   const attachLatest = useCallback(async () => {
@@ -280,16 +293,23 @@ export default function App() {
   );
 
   const suspect = caseFile?.suspect;
+  const marcusSpeaking = mode === "local" ? localVoice.speaking : false;
+  const micStatus: MicStatus = !inCall
+    ? "Idle"
+    : marcusSpeaking
+      ? "Marcus is speaking"
+      : "Listening";
+  const showBriefing = !inCall && transcript.length === 0 && !outcome;
 
   return (
     <div className="relative flex h-screen flex-col overflow-hidden text-paper">
       <header className="flex flex-col gap-3 border-b border-line bg-panel px-4 py-3 lg:flex-row lg:items-center lg:justify-between">
         <div>
-          <p className="font-mono text-[11px] tracking-[0.3em] text-amber">ALIBI DESK</p>
+          <p className="font-mono text-sm tracking-[0.22em] text-amber">ALIBI DESK</p>
           <h1 className="text-lg">{caseFile?.title ?? "Case #01: The Midnight Gallery Theft"}</h1>
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <div className="flex border border-line font-mono text-[11px] uppercase tracking-[0.16em]">
+          <div className="flex border border-line font-mono text-sm uppercase tracking-[0.12em]">
             <button
               type="button"
               className={`px-3 py-2 ${mode === "local" ? "bg-amber/15 text-amber" : "text-mute"}`}
@@ -309,13 +329,13 @@ export default function App() {
           </div>
           <div className="font-mono text-sm text-amber">{durationLabel}</div>
           {health?.phone_number ? (
-            <div className="font-mono text-[11px] text-mute">{health.phone_number}</div>
+            <div className="font-mono text-sm text-mute">{health.phone_number}</div>
           ) : null}
           {mode === "twilio" ? (
             <button
               type="button"
               onClick={() => void attachLatest()}
-              className="border border-line px-3 py-2 font-mono text-[11px] uppercase tracking-[0.16em] text-mute"
+              className="border border-line px-3 py-2 font-mono text-sm uppercase tracking-[0.12em] text-mute"
             >
               Attach Live Call
             </button>
@@ -324,9 +344,9 @@ export default function App() {
             <button
               type="button"
               onClick={hangUp}
-              className="flex items-center gap-2 border border-blood px-4 py-2 font-mono text-xs uppercase tracking-[0.16em] text-blood"
+              className="flex items-center gap-2 border border-blood px-4 py-2 font-mono text-sm uppercase tracking-[0.12em] text-blood"
             >
-              <PhoneOff size={14} />
+              <PhoneOff size={16} />
               Hang Up
             </button>
           ) : (
@@ -334,9 +354,9 @@ export default function App() {
               type="button"
               disabled={busy}
               onClick={() => void startCall()}
-              className="flex items-center gap-2 border border-amber px-4 py-2 font-mono text-xs uppercase tracking-[0.16em] text-amber disabled:opacity-40"
+              className="flex items-center gap-2 bg-amber px-5 py-3 font-mono text-base font-semibold uppercase tracking-[0.14em] text-ink shadow-lamp disabled:opacity-40"
             >
-              <Phone size={14} />
+              <Phone size={18} />
               Call Suspect
             </button>
           )}
@@ -344,14 +364,26 @@ export default function App() {
       </header>
 
       {error ? (
-        <div className="border-b border-blood/40 bg-blood/10 px-5 py-2 font-mono text-xs text-blood">
+        <div className="border-b border-blood/40 bg-blood/10 px-5 py-2 font-mono text-sm text-blood">
           {error}
         </div>
       ) : null}
       {!health?.gemini ? (
-        <div className="border-b border-amber/30 bg-amber/10 px-5 py-2 font-mono text-xs text-amber">
+        <div className="border-b border-amber/30 bg-amber/10 px-5 py-2 font-mono text-sm text-amber">
           GEMINI_API_KEY is missing. The desk can open, but Marcus cannot answer yet.
         </div>
+      ) : null}
+
+      {showBriefing ? (
+        <CaseBriefing
+          location={caseFile?.location ?? "Harbor & Vale Gallery"}
+          summary={
+            caseFile?.summary ??
+            "At 23:15 a rare painting, The Blue Harbor, vanished from a locked gallery."
+          }
+          suspectName={suspect?.name ?? "Marcus Vance"}
+          suspectRole={suspect?.role ?? "Night curator"}
+        />
       ) : null}
 
       <main className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto lg:grid-cols-[260px_minmax(0,1fr)_300px] lg:overflow-hidden">
@@ -359,11 +391,18 @@ export default function App() {
           name={suspect?.name ?? "Marcus Vance"}
           role={suspect?.role ?? "Night curator"}
           initials={suspect?.initials ?? "MV"}
+          location={caseFile?.location ?? "Harbor & Vale Gallery"}
+          alibi={
+            caseFile?.alibi ??
+            "From 23:00 to 23:30 he stayed at the reception desk by the main entrance, drank coffee, and never left. He went home at exactly 00:00."
+          }
           stress={state?.stress ?? 15}
           patience={state?.patience ?? 100}
           liesCaught={state?.caught_clues.length ?? 0}
-          speaking={mode === "local" ? localVoice.speaking : twilioCall.connected}
-          status={state?.status ?? "active"}
+          speaking={marcusSpeaking}
+          status={state?.status ?? "idle"}
+          inCall={inCall}
+          micStatus={micStatus}
         />
         <TranscriptFeed
           items={transcript}

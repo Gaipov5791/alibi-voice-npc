@@ -17,7 +17,7 @@ export default function EvidenceDossier({
 }: EvidenceDossierProps) {
   return (
     <aside className="flex min-h-[280px] flex-col border-t border-line bg-panel/80 p-5 lg:h-full lg:border-l lg:border-t-0">
-      <p className="font-mono text-[11px] tracking-[0.28em] text-amber">EVIDENCE DOSSIER</p>
+      <p className="font-mono text-sm tracking-[0.22em] text-amber">EVIDENCE DOSSIER</p>
       <div className="mt-4 space-y-3 overflow-y-auto">
         {clues.map((clue) => {
           const exposed = caught.includes(clue.id);
@@ -30,19 +30,19 @@ export default function EvidenceDossier({
             >
               <div className="flex items-start justify-between gap-3">
                 <div>
-                  <p className="font-mono text-[11px] tracking-[0.18em] text-mute">{clue.time}</p>
-                  <h3 className="mt-1 text-sm text-paper">{clue.title}</h3>
+                  <p className="font-mono text-sm tracking-[0.14em] text-mute">{clue.time}</p>
+                  <h3 className="mt-1 text-base text-paper">{clue.title}</h3>
                 </div>
                 {exposed ? (
-                  <span className="font-mono text-[10px] tracking-[0.18em] text-exposed">EXPOSED</span>
+                  <span className="font-mono text-sm tracking-[0.14em] text-exposed">EXPOSED</span>
                 ) : null}
               </div>
-              <p className="mt-2 text-xs leading-5 text-mute">{clue.detail}</p>
+              <p className="mt-2 text-sm leading-6 text-mute">{clue.detail}</p>
               <button
                 type="button"
                 disabled={!canPresent || exposed}
                 onClick={() => onPresent(clue.id)}
-                className="mt-3 w-full border border-amber/40 py-1.5 font-mono text-[11px] uppercase tracking-[0.18em] text-amber disabled:opacity-35"
+                className="mt-3 w-full border border-amber/40 py-2 font-mono text-sm uppercase tracking-[0.14em] text-amber disabled:opacity-35"
               >
                 {presented.includes(clue.id) && !exposed ? "Presented" : "Present"}
               </button>

@@ -17,10 +17,10 @@ export default function OutcomeModal({
   return (
     <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/70 p-6">
       <div className="w-full max-w-lg border border-amber/40 bg-panel p-8 shadow-lamp">
-        <p className="font-mono text-[11px] tracking-[0.28em] text-amber">INTERROGATION CLOSED</p>
+        <p className="font-mono text-sm tracking-[0.22em] text-amber">INTERROGATION CLOSED</p>
         <h2 className="mt-3 text-3xl text-paper">{solved ? "CASE SOLVED" : "SUSPECT HUNG UP"}</h2>
-        <p className="mt-4 text-sm leading-6 text-mute">{summary}</p>
-        <div className="mt-6 grid grid-cols-2 gap-3 font-mono text-xs uppercase tracking-[0.16em] text-paper">
+        <p className="mt-4 text-[15px] leading-6 text-mute">{summary}</p>
+        <div className="mt-6 grid grid-cols-2 gap-3 font-mono text-sm uppercase tracking-[0.12em] text-paper">
           <div className="border border-line p-3">
             Lies caught
             <div className="mt-2 text-2xl text-amber">{liesCaught} / 3</div>
@@ -33,7 +33,7 @@ export default function OutcomeModal({
         <button
           type="button"
           onClick={onReplay}
-          className="mt-6 w-full border border-amber bg-amber/10 py-3 font-mono text-xs uppercase tracking-[0.22em] text-amber"
+          className="mt-6 w-full border border-amber bg-amber/10 py-3 font-mono text-sm uppercase tracking-[0.18em] text-amber"
         >
           New Interrogation
         </button>
