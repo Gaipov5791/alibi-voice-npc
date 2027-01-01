@@ -1,10 +1,24 @@
 # Alibi
 
-Voice-first detective interrogation for the Twilio Voice AI Hackathon, Track 2.
+Voice-first detective interrogation for the Twilio Voice AI Hackathon, Track 2 — The Voice-First NPC.
 
 You play a detective. Call night curator **Marcus Vance**, question him out loud, interrupt him, and present evidence from the dossier. His stress and patience move in real time. He either confesses or hangs up.
 
 The interface, case file, and spoken replies are in English.
+
+## How to play
+
+At 23:15, a rare painting, The Blue Harbor, vanished from Harbor & Vale Gallery. You are the detective questioning the night curator, Marcus Vance.
+
+1. Click Call Suspect and ask Marcus questions out loud, or type them in the text field.
+2. Click Present to confront him with each of the three pieces of evidence.
+3. Marcus confesses when all three contradictions are caught or his stress reaches 85. If his patience reaches 0, he hangs up.
+
+The game is for people who enjoy detective stories and interactive narrative games.
+
+## Current status
+
+Local browser voice mode and the Twilio integration are implemented. Live Twilio calling has not been tested yet because the Twilio account is not available yet.
 
 ## Architecture
 
@@ -16,9 +30,15 @@ Twilio PSTN / Voice SDK ------>  ConversationRelay --WS--> Gemini engine
                                       +--> dashboard events
 ```
 
-One engine drives both local testing and Twilio calls. Session state lives in memory.
+Incoming phone calls arrive at `POST /twilio/incoming`. Browser calls from the Twilio Voice SDK arrive at `POST /twilio/voice`. Both handlers return TwiML that connects Twilio ConversationRelay to `/ws/twilio/{session_id}`.
 
-Local play uses the browser microphone for speech recognition and `POST /api/tts` for Marcus's spoken replies.
+On Twilio calls, ConversationRelay handles speech recognition and synthesis. Gemini 2.5 Flash generates Marcus's replies and uses function calling to update stress, patience, and caught clues. The React dashboard receives live updates over `/ws/dashboard/{session_id}`.
+
+In local mode, the browser microphone captures the detective's speech, and Marcus's voice is generated server-side with edge-tts through `POST /api/tts`. The optional `TTS_VOICE` variable changes the default voice `en-US-GuyNeural`.
+
+Interruption works as follows. Local mode stops the current spoken reply when the browser detects that the detective has started talking. On Twilio calls, ConversationRelay is marked interruptible. When the caller barges in, Twilio sends an `interrupt` event with the words heard so far. The server records that Marcus was cut off, drops the in-flight reply, and the dashboard transcript shows `[interrupted]`.
+
+One engine drives both local testing and Twilio calls. Session state lives in memory.
 
 ## Local setup
 
@@ -32,27 +52,23 @@ cp .env.example .env
 
 `DASHBOARD_SECRET` can stay empty for local desk play. Set it before you attach a live inbound Twilio call.
 
+Use two terminals. Start both from the repository root.
+
+**Terminal 1 — backend.** Activate `.venv` in this terminal before installing packages or starting Uvicorn.
+
 ```bash
 python -m venv .venv
 # Windows: .venv\Scripts\activate
 # macOS/Linux: source .venv/bin/activate
 pip install -r backend/requirements.txt
+uvicorn main:app --app-dir backend --reload --port 8000
+```
 
+**Terminal 2 — frontend.**
+
+```bash
 cd frontend
 npm install
-```
-
-Start the API:
-
-```bash
-cd backend
-uvicorn main:app --reload --port 8000
-```
-
-Start the desk:
-
-```bash
-cd frontend
 npm run dev
 ```
 
@@ -66,10 +82,10 @@ ConversationRelay is not available on Twilio trial accounts. Upgrade the account
 2. Point the TwiML App Voice URL to `https://PUBLIC_HOST/twilio/voice`.
 3. Point the number Voice webhook to `https://PUBLIC_HOST/twilio/incoming`.
 4. Fill the Twilio values in `.env`, including `PUBLIC_HOST` without a protocol.
-5. Set `DASHBOARD_SECRET` in `.env` to a private value. Keep `.env.example` empty.
+5. Set `DASHBOARD_SECRET` in `.env` to a private value. Leave the DASHBOARD_SECRET value empty in `.env.example`.
 6. Expose the backend with ngrok or a public host that supports WebSockets.
 
-Judges can call the Twilio number. On the desk, switch to **Twilio Call**, enter the dashboard secret, and use **Attach Live Call** to follow the inbound session. The latest-call lookup checks `X-Dashboard-Secret`. The dashboard WebSocket then sends that secret as its first message and receives session data only after the check succeeds.
+Once Twilio is configured, a caller can dial the Twilio number. On the desk, switch to **Twilio Call**, enter the dashboard secret, and use **Attach Live Call** to follow the inbound session. The latest-call lookup checks `X-Dashboard-Secret`. The dashboard WebSocket then sends that secret as its first message and receives session data only after the check succeeds.
 
 **Call Suspect** places a browser call through the Voice SDK. Local games and browser Twilio calls do not need the dashboard secret.
 
@@ -79,7 +95,7 @@ The server, not only the model, closes the call:
 
 - confession if all 3 clues are caught or stress reaches 85
 - hang-up if patience reaches 0
-- hang-up if the detective ends the call from the desk
+- hang-up if the detective ends the call from the desk; the dialog shows CALL ENDED
 
 ## Deploy notes
 
@@ -98,6 +114,11 @@ Set these Render environment variables in the dashboard. `render.yaml` marks the
 - `DASHBOARD_SECRET`
 
 The backend needs a public `wss://` URL and a host that stays awake during judging. A separate static host can serve the frontend if it proxies `/api`, `/twilio`, and `/ws` to the API.
+
+## More docs
+
+- [DEMO.md](DEMO.md) — a short demo script for a live walkthrough.
+- [SPEC.md](SPEC.md) — the project specification. It is written in Russian and contains spoilers for the case solution.
 
 ## License
 
