@@ -18,6 +18,8 @@ TWILIO_API_KEY_SECRET = os.getenv("TWILIO_API_KEY_SECRET", "").strip()
 TWILIO_TWIML_APP_SID = os.getenv("TWILIO_TWIML_APP_SID", "").strip()
 TWILIO_PHONE_NUMBER = os.getenv("TWILIO_PHONE_NUMBER", "").strip()
 PUBLIC_HOST = os.getenv("PUBLIC_HOST", "").strip()
+TTS_VOICE = os.getenv("TTS_VOICE", "en-US-GuyNeural").strip() or "en-US-GuyNeural"
+TTS_MAX_CHARS = 1000
 
 CORS_ORIGINS = [
     origin.strip()

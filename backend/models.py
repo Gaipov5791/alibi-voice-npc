@@ -68,6 +68,10 @@ class HealthResponse(BaseModel):
     phone_number: str | None = None
 
 
+class TtsRequest(BaseModel):
+    text: str = ""
+
+
 class InterrogationSession(BaseModel):
     session_id: str
     case_id: str = "case_01"

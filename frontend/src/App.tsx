@@ -79,7 +79,7 @@ export default function App() {
   const applyState = useCallback((next: SessionState) => {
     setState(next);
     setTranscript(
-      next.transcript.map((entry, index) => ({
+      (next.transcript ?? []).map((entry, index) => ({
         id: `${entry.speaker}-${index}-${entry.text.slice(0, 12)}`,
         speaker: entry.speaker,
         text: entry.text,
@@ -184,6 +184,7 @@ export default function App() {
     setError(null);
     playerHangup.current = false;
     try {
+      await localVoice.unlockAudio();
       playRing();
       const response = await fetch("/api/sessions", { method: "POST" });
       if (!response.ok) {

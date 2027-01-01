@@ -5,6 +5,7 @@ import json
 import time
 from typing import Any
 
+import edge_tts
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -13,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 import config
 import engine
 import twilio_handler
-from models import CreateSessionResponse, HealthResponse, InterrogationSession
+from models import CreateSessionResponse, HealthResponse, InterrogationSession, TtsRequest
 
 app = FastAPI(title="Alibi Voice NPC")
 app.add_middleware(
@@ -114,7 +115,7 @@ def twilio_ws_valid(websocket: WebSocket) -> bool:
     )
 
 
-@app.get("/api/health", response_model=HealthResponse)
+@app.api_route("/api/health", methods=["GET", "HEAD"], response_model=HealthResponse)
 async def health() -> HealthResponse:
     return HealthResponse(
         ok=True,
@@ -123,6 +124,26 @@ async def health() -> HealthResponse:
         voice_mode=config.VOICE_MODE,
         phone_number=config.TWILIO_PHONE_NUMBER or None,
     )
+
+
+@app.post("/api/tts")
+async def synthesize_speech(payload: TtsRequest) -> Response:
+    text = (payload.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Text is required")
+    if len(text) > config.TTS_MAX_CHARS:
+        raise HTTPException(status_code=400, detail="Text is too long")
+    try:
+        communicate = edge_tts.Communicate(text, config.TTS_VOICE)
+        audio = bytearray()
+        async for chunk in communicate.stream():
+            if chunk.get("type") == "audio":
+                audio.extend(chunk["data"])
+    except Exception:
+        raise HTTPException(status_code=502, detail="TTS failed") from None
+    if not audio:
+        raise HTTPException(status_code=502, detail="TTS failed")
+    return Response(content=bytes(audio), media_type="audio/mpeg")
 
 
 @app.post("/api/sessions", response_model=CreateSessionResponse)
@@ -135,15 +156,31 @@ async def create_session() -> CreateSessionResponse:
     )
 
 
+def attach_state(session: InterrogationSession) -> dict[str, Any]:
+    # The public latest-call lookup can return live meters and ids, but not
+    # another player's conversation. The dashboard fills the transcript from
+    # the session WebSocket after it attaches with the unguessable session id.
+    state = session.public_state().model_dump()
+    state["transcript"] = []
+    return state
+
+
+def latest_inbound_session() -> InterrogationSession | None:
+    for session in reversed(list(sessions.values())):
+        if session.source == "twilio-pstn":
+            return session
+    return None
+
+
 @app.get("/api/sessions/latest")
 async def latest_session() -> dict[str, Any]:
-    if not latest_session_id or latest_session_id not in sessions:
-        raise HTTPException(status_code=404, detail="No sessions yet")
-    session = sessions[latest_session_id]
+    session = latest_inbound_session()
+    if session is None:
+        raise HTTPException(status_code=404, detail="No live inbound call yet")
     return {
         "session_id": session.session_id,
         "case": engine.public_case().model_dump(),
-        "state": session.public_state().model_dump(),
+        "state": attach_state(session),
     }
 
 
