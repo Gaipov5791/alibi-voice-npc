@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from pathlib import Path
@@ -25,6 +26,7 @@ MAX_TOOL_ROUNDS = 6
 
 _case_cache: dict[str, Any] | None = None
 _client: genai.Client | None = None
+logger = logging.getLogger(__name__)
 
 
 def load_case() -> dict[str, Any]:
@@ -205,6 +207,10 @@ Behavior rules:
 def _history_to_contents(history: list[dict[str, Any]]) -> list[types.Content]:
     contents: list[types.Content] = []
     for item in history:
+        raw = item.get("raw")
+        if raw is not None:
+            contents.append(raw)
+            continue
         parts: list[types.Part] = []
         for part in item.get("parts", []):
             if "text" in part:
@@ -421,19 +427,24 @@ async def run_turn(
                     tool_parts.append(
                         {"function_response": {"name": name, "response": result}}
                     )
-                session.history.append({"role": "model", "parts": model_parts})
-                session.history.append({"role": "tool", "parts": tool_parts})
+                model_turn: dict[str, Any] = {"role": "model", "parts": model_parts}
+                candidates = getattr(response, "candidates", None) or []
+                raw_content = getattr(candidates[0], "content", None) if candidates else None
+                if raw_content is not None:
+                    model_turn["raw"] = raw_content
+                session.history.append(model_turn)
+                session.history.append({"role": "user", "parts": tool_parts})
                 if session.status != "active":
                     break
                 continue
 
             reply = sanitize_speech(getattr(response, "text", None) or "")
             break
-    except Exception as exc:
+    except Exception:
         if not config.GEMINI_API_KEY:
             reply = "The line is dead. The station never patched this call through."
         else:
-            print(f"Gemini turn failed: {exc}")
+            logger.exception("Gemini turn failed")
             reply = "The line crackles. Give me a second and ask that again."
 
     forced = apply_server_rules(session)
