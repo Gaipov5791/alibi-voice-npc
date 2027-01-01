@@ -174,6 +174,15 @@ async def health() -> HealthResponse:
     )
 
 
+def tts_prosody(stress: int) -> tuple[str, str]:
+    level = max(0, min(100, int(stress)))
+    if level >= 75:
+        return "+15%", "+4Hz"
+    if level >= 40:
+        return "+8%", "+2Hz"
+    return "+0%", "+0Hz"
+
+
 @app.post("/api/tts")
 async def synthesize_speech(payload: TtsRequest) -> Response:
     text = (payload.text or "").strip()
@@ -181,8 +190,14 @@ async def synthesize_speech(payload: TtsRequest) -> Response:
         raise HTTPException(status_code=400, detail="Text is required")
     if len(text) > config.TTS_MAX_CHARS:
         raise HTTPException(status_code=400, detail="Text is too long")
+    rate, pitch = tts_prosody(payload.stress)
     try:
-        communicate = edge_tts.Communicate(text, config.TTS_VOICE)
+        communicate = edge_tts.Communicate(
+            text,
+            config.TTS_VOICE,
+            rate=rate,
+            pitch=pitch,
+        )
         audio = bytearray()
         async for chunk in communicate.stream():
             if chunk.get("type") == "audio":
@@ -329,7 +344,13 @@ async def local_ws(websocket: WebSocket, session_id: str) -> None:
                     greeting, events = engine.start_call(session)
                     await broadcast(session_id, events)
                     await websocket.send_text(
-                        json.dumps({"type": "suspect_reply", "text": greeting})
+                        json.dumps(
+                            {
+                                "type": "suspect_reply",
+                                "text": greeting,
+                                "stress": session.stress,
+                            }
+                        )
                     )
                     continue
 
@@ -356,7 +377,13 @@ async def local_ws(websocket: WebSocket, session_id: str) -> None:
                     await broadcast(session_id, events)
                     if reply:
                         await websocket.send_text(
-                            json.dumps({"type": "suspect_reply", "text": reply})
+                            json.dumps(
+                                {
+                                    "type": "suspect_reply",
+                                    "text": reply,
+                                    "stress": session.stress,
+                                }
+                            )
                         )
                     continue
 
@@ -371,7 +398,13 @@ async def local_ws(websocket: WebSocket, session_id: str) -> None:
                     await broadcast(session_id, events)
                     if reply:
                         await websocket.send_text(
-                            json.dumps({"type": "suspect_reply", "text": reply})
+                            json.dumps(
+                                {
+                                    "type": "suspect_reply",
+                                    "text": reply,
+                                    "stress": session.stress,
+                                }
+                            )
                         )
                     continue
 

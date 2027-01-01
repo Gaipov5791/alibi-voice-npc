@@ -12,7 +12,8 @@ export function useLocalVoice() {
   const socketRef = useRef<WebSocket | null>(null);
   const recognitionRef = useRef<SpeechRecognition | null>(null);
   const listeningRef = useRef(false);
-  const speakCallback = useRef<((text: string) => void) | null>(null);
+  const speakCallback = useRef<((text: string, stress?: number) => void) | null>(null);
+  const stressRef = useRef(15);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
   const speakAbortRef = useRef<AbortController | null>(null);
@@ -70,12 +71,19 @@ export function useLocalVoice() {
     }
   }, [getAudio]);
 
+  const setStress = useCallback((stress: number) => {
+    stressRef.current = stress;
+  }, []);
+
   const speak = useCallback(
-    (text: string) => {
+    (text: string, stress?: number) => {
       stopSpeaking();
       const trimmed = text.trim();
       if (!trimmed) {
         return;
+      }
+      if (typeof stress === "number") {
+        stressRef.current = stress;
       }
       const token = speakTokenRef.current;
       const controller = new AbortController();
@@ -85,7 +93,7 @@ export function useLocalVoice() {
           const response = await fetch("/api/tts", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text: trimmed }),
+            body: JSON.stringify({ text: trimmed, stress: stressRef.current }),
             signal: controller.signal,
           });
           if (!response.ok || token !== speakTokenRef.current) {
@@ -213,9 +221,13 @@ export function useLocalVoice() {
         };
         socket.onerror = () => reject(new Error("Local voice socket failed"));
         socket.onmessage = (message) => {
-          const payload = JSON.parse(message.data) as { type: string; text?: string };
+          const payload = JSON.parse(message.data) as {
+            type: string;
+            text?: string;
+            stress?: number;
+          };
           if (payload.type === "suspect_reply" && payload.text) {
-            speakCallback.current?.(payload.text);
+            speakCallback.current?.(payload.text, payload.stress);
           }
         };
       }),
@@ -241,6 +253,7 @@ export function useLocalVoice() {
     disconnect,
     send,
     speak,
+    setStress,
     unlockAudio,
     startListening,
     stopListening,

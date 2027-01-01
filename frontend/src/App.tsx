@@ -65,6 +65,10 @@ export default function App() {
   const twilioCall = useTwilioCall();
 
   useEffect(() => {
+    localVoice.setStress(state?.stress ?? 15);
+  }, [localVoice, state?.stress]);
+
+  useEffect(() => {
     void fetch("/api/health")
       .then((response) => response.json())
       .then((payload: HealthInfo) => setHealth(payload))

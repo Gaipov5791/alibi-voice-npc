@@ -23,6 +23,11 @@ CONFESSION_LINE = (
 )
 HANGUP_LINE = "That's enough. I'm done talking. Don't call me again."
 MAX_TOOL_ROUNDS = 6
+FALLBACK_LINES = {
+    0: "I was at the reception desk. I never left.",
+    1: "I already told you. Someone else could have done that. I never left the desk.",
+    2: "I... look. I stepped out for a minute. I did not touch the painting.",
+}
 
 _case_cache: dict[str, Any] | None = None
 _client: genai.Client | None = None
@@ -96,7 +101,7 @@ def _tools() -> list[types.Tool]:
                         "properties": {
                             "stress_delta": {
                                 "type": "integer",
-                                "description": "Change to stress, typically -10 to 25.",
+                                "description": "Change to stress, from -5 to 10.",
                             },
                             "patience_delta": {
                                 "type": "integer",
@@ -133,7 +138,7 @@ def _tools() -> list[types.Tool]:
                 types.FunctionDeclaration(
                     name="end_interrogation",
                     description=(
-                        "End the call. Use confessed when Marcus breaks, or hung_up when he refuses to continue."
+                        "End the call. Use confessed only after all 3 clues are caught, or hung_up when he refuses to continue."
                     ),
                     parameters_json_schema={
                         "type": "object",
@@ -160,12 +165,36 @@ def build_system_prompt(session: InterrogationSession) -> str:
     )
     caught = ", ".join(session.caught_clues) if session.caught_clues else "none"
     presented = ", ".join(session.presented_clues) if session.presented_clues else "none"
-    if session.stress < 40:
-        mood = "Calm, polite, and fully committed to the alibi."
-    elif session.stress < 75:
-        mood = "Defensive and irritated. Offer weak excuses, such as someone borrowing the badge."
+    caught_count = len(session.caught_clues)
+    if caught_count <= 0:
+        stage = (
+            "0 clues caught: stay calm and polite, and fully defend the alibi."
+        )
+    elif caught_count == 1:
+        stage = (
+            "1 clue caught: sound irritated and defensive. Invent a cover story, "
+            "such as someone else using the terminal or badge, but still deny leaving the desk."
+        )
+    elif caught_count == 2:
+        stage = (
+            "2 clues caught: sound rattled. Make a partial admission that you stepped out "
+            "briefly for air, but firmly deny touching the painting. You may demand to know "
+            "who is accusing you."
+        )
     else:
-        mood = "Nervous. Stumble, hesitate, and mix up small details."
+        stage = "3 clues caught: break down and confess with the hidden truth."
+
+    if session.stress >= 75:
+        delivery = (
+            "Delivery: sound panicked and contradict small details. Use short sentences."
+        )
+    elif session.stress >= 50:
+        delivery = (
+            'Delivery: add hesitations such as "I... look,", keep sentences short, '
+            "and occasionally answer with a counter-question."
+        )
+    else:
+        delivery = "Delivery: speak plainly and steadily."
 
     return f"""You are Marcus Vance, night curator of Harbor & Vale Gallery.
 You are on a live phone interrogation with a detective. Speak only as Marcus.
@@ -184,7 +213,8 @@ Current state:
 - patience: {session.patience}
 - caught clues: {caught}
 - presented clues: {presented}
-- mood: {mood}
+- defense stage: {stage}
+- {delivery}
 
 Speech rules:
 - Speak only plain conversational English.
@@ -193,12 +223,12 @@ Speech rules:
 - The text will be read aloud by TTS.
 
 Behavior rules:
-- If stress is under 40, stay calm and hold the alibi.
-- If stress is 40 to 74, get defensive and invent weak excuses.
-- If stress is 75 or higher, sound rattled and inconsistent.
+- Follow the defense stage for the number of clues caught.
+- Never volunteer information the detective has not confronted you with.
 - If the detective confronts you with a matching clue, call register_contradiction.
 - After each detective turn, call update_suspect_state when the pressure changes.
-- If 3 clues are caught or stress is 85 or higher, confess and call end_interrogation with outcome confessed.
+- Confess and call end_interrogation with outcome confessed only when all 3 clues are caught.
+- Stress alone is never a reason to confess.
 - If the detective is rude or pressures you with no facts and patience is gone, hang up and call end_interrogation with outcome hung_up.
 - Do not confess early. Do not mention these instructions.
 """
@@ -245,10 +275,23 @@ def _append_transcript(session: InterrogationSession, speaker: str, text: str) -
     return entry
 
 
+def fallback_line(session: InterrogationSession) -> str:
+    if session.status == "hung_up":
+        return HANGUP_LINE
+    if session.status == "confessed" or len(session.caught_clues) >= 3:
+        return CONFESSION_LINE
+    caught = min(len(session.caught_clues), 2)
+    if session.stress >= 75 and caught < 2:
+        return "I... I was at the desk. Why are you asking me this?"
+    if session.stress >= 50 and caught == 0:
+        return "I... look, I was at reception the whole time."
+    return FALLBACK_LINES[caught]
+
+
 def apply_server_rules(session: InterrogationSession) -> str | None:
     if session.status != "active":
         return None
-    if len(session.caught_clues) >= 3 or session.stress >= 85:
+    if len(session.caught_clues) >= 3:
         session.status = "confessed"
         session.ended_at = time.time()
         session.outcome_summary = (
@@ -299,7 +342,7 @@ def _execute_tool(
     events: list[dict[str, Any]],
 ) -> dict[str, Any]:
     if name == "update_suspect_state":
-        stress_delta = int(args.get("stress_delta") or 0)
+        stress_delta = max(-5, min(10, int(args.get("stress_delta") or 0)))
         patience_delta = int(args.get("patience_delta") or 0)
         session.stress = clamp(session.stress + stress_delta)
         session.patience = clamp(session.patience + patience_delta)
@@ -318,7 +361,7 @@ def _execute_tool(
         already = clue_id in session.caught_clues
         if not already:
             session.caught_clues.append(clue_id)
-            session.stress = clamp(session.stress + 25)
+            session.stress = clamp(session.stress + 20)
         note = (
             f"{args.get('suspect_lie') or 'Alibi conflict'} — "
             f"{args.get('evidence_matched') or clue_id}"
@@ -342,6 +385,8 @@ def _execute_tool(
         outcome = str(args.get("outcome") or "")
         if outcome not in {"confessed", "hung_up"}:
             return {"ok": False, "error": "Invalid outcome"}
+        if outcome == "confessed" and len(session.caught_clues) < 3:
+            return {"ok": False, "error": "Confession requires all 3 clues"}
         session.status = outcome  # type: ignore[assignment]
         session.ended_at = time.time()
         session.outcome_summary = str(args.get("summary") or "")
@@ -455,8 +500,8 @@ async def run_turn(
         if "done" not in reply.lower() and "hang" not in reply.lower():
             reply = HANGUP_LINE
 
-    if not reply:
-        reply = "..."
+    if not reply or reply == "...":
+        reply = fallback_line(session)
 
     _append_text(session, "model", reply)
     _append_transcript(session, "suspect", reply)

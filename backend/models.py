@@ -70,6 +70,7 @@ class HealthResponse(BaseModel):
 
 class TtsRequest(BaseModel):
     text: str = ""
+    stress: int = 15
 
 
 class InterrogationSession(BaseModel):
