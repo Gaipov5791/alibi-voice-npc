@@ -31,6 +31,7 @@ locks: dict[str, asyncio.Lock] = {}
 dashboard_clients: dict[str, set[WebSocket]] = {}
 twilio_sockets: dict[str, WebSocket] = {}
 latest_session_id: str | None = None
+DASHBOARD_AUTH_TIMEOUT_SECONDS = 5.0
 
 
 def get_session(session_id: str) -> InterrogationSession:
@@ -62,6 +63,28 @@ def require_dashboard_secret(request: Request) -> None:
 def require_inbound_access(request: Request, session: InterrogationSession) -> None:
     if inbound_session(session):
         require_dashboard_secret(request)
+
+
+async def authenticate_inbound_dashboard(websocket: WebSocket) -> bool:
+    if not config.DASHBOARD_SECRET:
+        return False
+    try:
+        raw = await asyncio.wait_for(
+            websocket.receive_text(),
+            timeout=DASHBOARD_AUTH_TIMEOUT_SECONDS,
+        )
+    except (asyncio.TimeoutError, WebSocketDisconnect, RuntimeError):
+        return False
+    try:
+        message = json.loads(raw)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(message, dict) or message.get("type") != "auth":
+        return False
+    provided = message.get("dashboard_secret")
+    if not isinstance(provided, str):
+        return False
+    return dashboard_secret_matches(provided)
 
 
 def session_lock(session_id: str) -> asyncio.Lock:
@@ -250,12 +273,21 @@ async def dashboard_ws(websocket: WebSocket, session_id: str) -> None:
     if session is None:
         await websocket.close(code=4404)
         return
-    if inbound_session(session) and not dashboard_secret_matches(
-        websocket.query_params.get("dashboard_secret")
-    ):
-        await websocket.close(code=4403)
-        return
     await websocket.accept()
+    if inbound_session(session):
+        if not await authenticate_inbound_dashboard(websocket):
+            try:
+                await websocket.close(code=4403)
+            except RuntimeError:
+                pass
+            return
+        session = sessions.get(session_id)
+        if session is None:
+            try:
+                await websocket.close(code=4404)
+            except RuntimeError:
+                pass
+            return
     dashboard_clients.setdefault(session_id, set()).add(websocket)
     await websocket.send_text(
         json.dumps(

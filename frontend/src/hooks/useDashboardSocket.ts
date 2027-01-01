@@ -1,13 +1,9 @@
 import { useEffect, useRef } from "react";
 import type { DashboardEvent } from "../types";
 
-function dashboardUrl(sessionId: string, dashboardSecret?: string | null): string {
+function dashboardUrl(sessionId: string): string {
   const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-  const base = `${protocol}://${window.location.host}/ws/dashboard/${sessionId}`;
-  if (!dashboardSecret) {
-    return base;
-  }
-  return `${base}?dashboard_secret=${encodeURIComponent(dashboardSecret)}`;
+  return `${protocol}://${window.location.host}/ws/dashboard/${sessionId}`;
 }
 
 export function useDashboardSocket(
@@ -22,7 +18,17 @@ export function useDashboardSocket(
     if (!sessionId) {
       return;
     }
-    const socket = new WebSocket(dashboardUrl(sessionId, dashboardSecret));
+    const socket = new WebSocket(dashboardUrl(sessionId));
+    socket.onopen = () => {
+      if (dashboardSecret) {
+        socket.send(
+          JSON.stringify({
+            type: "auth",
+            dashboard_secret: dashboardSecret,
+          }),
+        );
+      }
+    };
     socket.onmessage = (message) => {
       try {
         handler.current(JSON.parse(message.data) as DashboardEvent);
