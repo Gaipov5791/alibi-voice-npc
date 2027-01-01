@@ -1,0 +1,6 @@
+{
+  "rewrites": [
+    { "source": "/api/:path*", "destination": "https://PUBLIC_HOST/api/:path*" },
+    { "source": "/twilio/:path*", "destination": "https://PUBLIC_HOST/twilio/:path*" }
+  ]
+}

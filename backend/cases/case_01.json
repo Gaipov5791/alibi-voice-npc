@@ -1,0 +1,34 @@
+{
+  "id": "case_01",
+  "title": "Case #01: The Midnight Gallery Theft",
+  "summary": "At 23:15 a rare painting, The Blue Harbor, vanished from a locked gallery.",
+  "location": "Harbor & Vale Gallery",
+  "suspect": {
+    "name": "Marcus Vance",
+    "role": "Night curator",
+    "initials": "MV"
+  },
+  "alibi": "From 23:00 to 23:30 he stayed at the reception desk by the main entrance, drank coffee, and never left. He went home at exactly 00:00.",
+  "hidden_truth": "At 23:09 he disabled camera #4 from his terminal. At 23:12 he used his keycard on the service door, carried the painting to his car, and left the parking lot at 23:24.",
+  "welcome_greeting": "Hello? This is Marcus Vance. Who is this?",
+  "clues": [
+    {
+      "id": "keycard_log",
+      "title": "Keycard Access Log",
+      "time": "23:12",
+      "detail": "Marcus Vance's keycard opened the service door at 23:12."
+    },
+    {
+      "id": "cctv_blindspot",
+      "title": "CCTV System Log",
+      "time": "23:09",
+      "detail": "Camera #4 was disabled from Marcus Vance's terminal at 23:09."
+    },
+    {
+      "id": "parking_witness",
+      "title": "Parking Witness Note",
+      "time": "23:24",
+      "detail": "A witness saw Marcus Vance's black sedan leaving the parking lot at 23:24."
+    }
+  ]
+}

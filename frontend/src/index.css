@@ -1,0 +1,43 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color: #e8e0d0;
+  background: #0b0e14;
+  font-family: "Libre Baskerville", Georgia, serif;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+@media (max-width: 1023px) {
+  html,
+  body,
+  #root {
+    overflow: auto;
+  }
+}
+
+body {
+  background:
+    radial-gradient(circle at top, rgba(212, 162, 76, 0.08), transparent 32%),
+    #0b0e14;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2a3142;
+}

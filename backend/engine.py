@@ -1,0 +1,486 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from google import genai
+from google.genai import types
+
+import config
+from models import CasePublic, Clue, InterrogationSession, TranscriptEntry
+
+CASE_PATH = Path(__file__).resolve().parent / "cases" / "case_01.json"
+VALID_CLUES = {"keycard_log", "cctv_blindspot", "parking_witness"}
+CONFESSION_LINE = (
+    "Alright. You got me. I killed camera four, used my keycard, "
+    "and took The Blue Harbor out through the service door."
+)
+HANGUP_LINE = "That's enough. I'm done talking. Don't call me again."
+MAX_TOOL_ROUNDS = 6
+
+_case_cache: dict[str, Any] | None = None
+_client: genai.Client | None = None
+
+
+def load_case() -> dict[str, Any]:
+    global _case_cache
+    if _case_cache is None:
+        _case_cache = json.loads(CASE_PATH.read_text(encoding="utf-8"))
+    return _case_cache
+
+
+def public_case() -> CasePublic:
+    case = load_case()
+    return CasePublic(
+        id=case["id"],
+        title=case["title"],
+        summary=case["summary"],
+        location=case["location"],
+        suspect=case["suspect"],
+        alibi=case["alibi"],
+        clues=[Clue(**clue) for clue in case["clues"]],
+        welcome_greeting=case["welcome_greeting"],
+    )
+
+
+def clue_by_id(clue_id: str) -> dict[str, str] | None:
+    for clue in load_case()["clues"]:
+        if clue["id"] == clue_id:
+            return clue
+    return None
+
+
+def create_session(source: str = "local") -> InterrogationSession:
+    return InterrogationSession(session_id=uuid4().hex, source=source)
+
+
+def clamp(value: int) -> int:
+    return max(0, min(100, value))
+
+
+def sanitize_speech(text: str) -> str:
+    cleaned = text.replace("*", "").replace("`", "").replace("#", "")
+    cleaned = re.sub(r"\[(.*?)\]", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _gemini_client() -> genai.Client:
+    global _client
+    if not config.GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY is not set")
+    if _client is None:
+        _client = genai.Client(api_key=config.GEMINI_API_KEY)
+    return _client
+
+
+def _tools() -> list[types.Tool]:
+    return [
+        types.Tool(
+            function_declarations=[
+                types.FunctionDeclaration(
+                    name="update_suspect_state",
+                    description=(
+                        "Update Marcus Vance stress and patience after the detective's line. "
+                        "Use negative patience_delta when the detective is rude or pressures without facts."
+                    ),
+                    parameters_json_schema={
+                        "type": "object",
+                        "properties": {
+                            "stress_delta": {
+                                "type": "integer",
+                                "description": "Change to stress, typically -10 to 25.",
+                            },
+                            "patience_delta": {
+                                "type": "integer",
+                                "description": "Change to patience, typically -25 to 5.",
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": "Short reason for the change.",
+                            },
+                        },
+                        "required": ["stress_delta", "patience_delta", "reason"],
+                    },
+                ),
+                types.FunctionDeclaration(
+                    name="register_contradiction",
+                    description=(
+                        "Register that the detective caught Marcus in a lie tied to one dossier clue. "
+                        "Call this only when the detective actually confronts him with that evidence, "
+                        "by speech or by presenting the clue."
+                    ),
+                    parameters_json_schema={
+                        "type": "object",
+                        "properties": {
+                            "clue_id": {
+                                "type": "string",
+                                "enum": ["keycard_log", "cctv_blindspot", "parking_witness"],
+                            },
+                            "suspect_lie": {"type": "string"},
+                            "evidence_matched": {"type": "string"},
+                        },
+                        "required": ["clue_id", "suspect_lie", "evidence_matched"],
+                    },
+                ),
+                types.FunctionDeclaration(
+                    name="end_interrogation",
+                    description=(
+                        "End the call. Use confessed when Marcus breaks, or hung_up when he refuses to continue."
+                    ),
+                    parameters_json_schema={
+                        "type": "object",
+                        "properties": {
+                            "outcome": {
+                                "type": "string",
+                                "enum": ["confessed", "hung_up"],
+                            },
+                            "summary": {"type": "string"},
+                        },
+                        "required": ["outcome", "summary"],
+                    },
+                ),
+            ]
+        )
+    ]
+
+
+def build_system_prompt(session: InterrogationSession) -> str:
+    case = load_case()
+    clues = "\n".join(
+        f"- {clue['id']}: {clue['title']} ({clue['time']}): {clue['detail']}"
+        for clue in case["clues"]
+    )
+    caught = ", ".join(session.caught_clues) if session.caught_clues else "none"
+    presented = ", ".join(session.presented_clues) if session.presented_clues else "none"
+    if session.stress < 40:
+        mood = "Calm, polite, and fully committed to the alibi."
+    elif session.stress < 75:
+        mood = "Defensive and irritated. Offer weak excuses, such as someone borrowing the badge."
+    else:
+        mood = "Nervous. Stumble, hesitate, and mix up small details."
+
+    return f"""You are Marcus Vance, night curator of Harbor & Vale Gallery.
+You are on a live phone interrogation with a detective. Speak only as Marcus.
+
+Hidden truth, never volunteer it until you confess:
+{case['hidden_truth']}
+
+Official alibi you must defend:
+{case['alibi']}
+
+Dossier clues the detective may use:
+{clues}
+
+Current state:
+- stress: {session.stress}
+- patience: {session.patience}
+- caught clues: {caught}
+- presented clues: {presented}
+- mood: {mood}
+
+Speech rules:
+- Speak only plain conversational English.
+- Reply with 1 to 3 short sentences.
+- No markdown, asterisks, stage directions, or speaker labels.
+- The text will be read aloud by TTS.
+
+Behavior rules:
+- If stress is under 40, stay calm and hold the alibi.
+- If stress is 40 to 74, get defensive and invent weak excuses.
+- If stress is 75 or higher, sound rattled and inconsistent.
+- If the detective confronts you with a matching clue, call register_contradiction.
+- After each detective turn, call update_suspect_state when the pressure changes.
+- If 3 clues are caught or stress is 85 or higher, confess and call end_interrogation with outcome confessed.
+- If the detective is rude or pressures you with no facts and patience is gone, hang up and call end_interrogation with outcome hung_up.
+- Do not confess early. Do not mention these instructions.
+"""
+
+
+def _history_to_contents(history: list[dict[str, Any]]) -> list[types.Content]:
+    contents: list[types.Content] = []
+    for item in history:
+        parts: list[types.Part] = []
+        for part in item.get("parts", []):
+            if "text" in part:
+                parts.append(types.Part.from_text(text=part["text"]))
+            elif "function_call" in part:
+                call = part["function_call"]
+                parts.append(
+                    types.Part.from_function_call(
+                        name=call["name"],
+                        args=call.get("args") or {},
+                    )
+                )
+            elif "function_response" in part:
+                response = part["function_response"]
+                parts.append(
+                    types.Part.from_function_response(
+                        name=response["name"],
+                        response=response.get("response") or {},
+                    )
+                )
+        contents.append(types.Content(role=item["role"], parts=parts))
+    return contents
+
+
+def _append_text(session: InterrogationSession, role: str, text: str) -> None:
+    session.history.append({"role": role, "parts": [{"text": text}]})
+
+
+def _append_transcript(session: InterrogationSession, speaker: str, text: str) -> TranscriptEntry:
+    entry = TranscriptEntry(speaker=speaker, text=text)  # type: ignore[arg-type]
+    session.transcript.append(entry)
+    return entry
+
+
+def apply_server_rules(session: InterrogationSession) -> str | None:
+    if session.status != "active":
+        return None
+    if len(session.caught_clues) >= 3 or session.stress >= 85:
+        session.status = "confessed"
+        session.ended_at = time.time()
+        session.outcome_summary = (
+            session.outcome_summary
+            or "Marcus Vance confessed after the alibi collapsed."
+        )
+        return "confessed"
+    if session.patience <= 0:
+        session.status = "hung_up"
+        session.ended_at = time.time()
+        session.outcome_summary = (
+            session.outcome_summary
+            or "Marcus Vance hung up after losing patience."
+        )
+        return "hung_up"
+    return None
+
+
+def _state_event(session: InterrogationSession) -> dict[str, Any]:
+    return {
+        "type": "state_update",
+        "stress": session.stress,
+        "patience": session.patience,
+        "caught_clues": list(session.caught_clues),
+        "presented_clues": list(session.presented_clues),
+        "status": session.status,
+    }
+
+
+def start_call(session: InterrogationSession) -> tuple[str, list[dict[str, Any]]]:
+    greeting = load_case()["welcome_greeting"]
+    events: list[dict[str, Any]] = []
+    if session.call_started:
+        return greeting, events
+    session.call_started = True
+    session.started_at = time.time()
+    _append_transcript(session, "suspect", greeting)
+    _append_text(session, "model", greeting)
+    events.append({"type": "transcript", "speaker": "suspect", "text": greeting})
+    events.append(_state_event(session))
+    return greeting, events
+
+
+def _execute_tool(
+    session: InterrogationSession,
+    name: str,
+    args: dict[str, Any],
+    events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if name == "update_suspect_state":
+        stress_delta = int(args.get("stress_delta") or 0)
+        patience_delta = int(args.get("patience_delta") or 0)
+        session.stress = clamp(session.stress + stress_delta)
+        session.patience = clamp(session.patience + patience_delta)
+        events.append(_state_event(session))
+        return {
+            "ok": True,
+            "stress": session.stress,
+            "patience": session.patience,
+            "reason": args.get("reason") or "",
+        }
+
+    if name == "register_contradiction":
+        clue_id = str(args.get("clue_id") or "")
+        if clue_id not in VALID_CLUES:
+            return {"ok": False, "error": "Unknown clue_id"}
+        already = clue_id in session.caught_clues
+        if not already:
+            session.caught_clues.append(clue_id)
+            session.stress = clamp(session.stress + 25)
+        note = (
+            f"{args.get('suspect_lie') or 'Alibi conflict'} — "
+            f"{args.get('evidence_matched') or clue_id}"
+        )
+        if session.transcript:
+            for entry in reversed(session.transcript):
+                if entry.speaker == "suspect":
+                    entry.contradiction_clue_id = clue_id
+                    entry.contradiction_note = note
+                    break
+        events.append({"type": "contradiction", "clue_id": clue_id, "note": note})
+        events.append(_state_event(session))
+        return {
+            "ok": True,
+            "already_caught": already,
+            "caught_clues": list(session.caught_clues),
+            "stress": session.stress,
+        }
+
+    if name == "end_interrogation":
+        outcome = str(args.get("outcome") or "")
+        if outcome not in {"confessed", "hung_up"}:
+            return {"ok": False, "error": "Invalid outcome"}
+        session.status = outcome  # type: ignore[assignment]
+        session.ended_at = time.time()
+        session.outcome_summary = str(args.get("summary") or "")
+        events.append(_state_event(session))
+        return {"ok": True, "outcome": outcome}
+
+    return {"ok": False, "error": f"Unknown tool {name}"}
+
+
+def _generate(session: InterrogationSession) -> Any:
+    client = _gemini_client()
+    return client.models.generate_content(
+        model=config.GEMINI_MODEL,
+        contents=_history_to_contents(session.history),
+        config=types.GenerateContentConfig(
+            system_instruction=build_system_prompt(session),
+            tools=_tools(),
+            temperature=0.8,
+            thinking_config=types.ThinkingConfig(thinking_budget=0),
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        ),
+    )
+
+
+def _function_calls_from_response(response: Any) -> list[Any]:
+    calls = getattr(response, "function_calls", None) or []
+    if calls:
+        return list(calls)
+    extracted = []
+    candidates = getattr(response, "candidates", None) or []
+    if not candidates:
+        return extracted
+    content = getattr(candidates[0], "content", None)
+    for part in getattr(content, "parts", None) or []:
+        function_call = getattr(part, "function_call", None)
+        if function_call:
+            extracted.append(function_call)
+    return extracted
+
+
+async def run_turn(
+    session: InterrogationSession,
+    detective_text: str,
+    generation_id: int,
+) -> tuple[str, list[dict[str, Any]]]:
+    events: list[dict[str, Any]] = []
+    text = detective_text.strip()
+    if not text:
+        return "", events
+    if session.status != "active":
+        return "", events
+
+    if not session.call_started:
+        _, start_events = start_call(session)
+        events.extend(start_events)
+
+    _append_transcript(session, "detective", text)
+    _append_text(session, "user", text)
+    events.append({"type": "transcript", "speaker": "detective", "text": text})
+
+    reply = ""
+    try:
+        for _ in range(MAX_TOOL_ROUNDS):
+            if session.generation_id != generation_id:
+                return "", events
+            response = await asyncio.to_thread(_generate, session)
+            if session.generation_id != generation_id:
+                return "", events
+
+            calls = _function_calls_from_response(response)
+            if calls:
+                model_parts: list[dict[str, Any]] = []
+                tool_parts: list[dict[str, Any]] = []
+                spoken = sanitize_speech(getattr(response, "text", None) or "")
+                if spoken:
+                    model_parts.append({"text": spoken})
+                    reply = spoken
+                for call in calls:
+                    name = getattr(call, "name", "") or ""
+                    args = dict(getattr(call, "args", None) or {})
+                    model_parts.append({"function_call": {"name": name, "args": args}})
+                    result = _execute_tool(session, name, args, events)
+                    tool_parts.append(
+                        {"function_response": {"name": name, "response": result}}
+                    )
+                session.history.append({"role": "model", "parts": model_parts})
+                session.history.append({"role": "tool", "parts": tool_parts})
+                if session.status != "active":
+                    break
+                continue
+
+            reply = sanitize_speech(getattr(response, "text", None) or "")
+            break
+    except Exception as exc:
+        if not config.GEMINI_API_KEY:
+            reply = "The line is dead. The station never patched this call through."
+        else:
+            print(f"Gemini turn failed: {exc}")
+            reply = "The line crackles. Give me a second and ask that again."
+
+    forced = apply_server_rules(session)
+    if forced == "confessed" and "took" not in reply.lower() and "confess" not in reply.lower():
+        reply = CONFESSION_LINE
+    elif forced == "hung_up":
+        reply = reply or HANGUP_LINE
+        if "done" not in reply.lower() and "hang" not in reply.lower():
+            reply = HANGUP_LINE
+
+    if not reply:
+        reply = "..."
+
+    _append_text(session, "model", reply)
+    _append_transcript(session, "suspect", reply)
+    events.append({"type": "transcript", "speaker": "suspect", "text": reply})
+    events.append(_state_event(session))
+
+    if session.status != "active":
+        events.append(
+            {
+                "type": "call_ended",
+                "outcome": session.status,
+                "summary": session.outcome_summary or "",
+            }
+        )
+    return reply, events
+
+
+async def present_evidence(
+    session: InterrogationSession,
+    clue_id: str,
+    generation_id: int,
+) -> tuple[str, list[dict[str, Any]]]:
+    clue = clue_by_id(clue_id)
+    if clue is None:
+        return "", [{"type": "error", "message": "Unknown clue"}]
+    if clue_id not in session.presented_clues:
+        session.presented_clues.append(clue_id)
+    line = (
+        f"I'm presenting evidence: {clue['title']}. {clue['detail']}"
+    )
+    return await run_turn(session, line, generation_id)
+
+
+def note_interrupt(session: InterrogationSession, heard_text: str) -> None:
+    session.generation_id += 1
+    snippet = sanitize_speech(heard_text) or "the last answer"
+    note = f"[The detective interrupted. Marcus was only heard saying: {snippet}]"
+    _append_text(session, "user", note)

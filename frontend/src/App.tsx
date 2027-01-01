@@ -1,0 +1,395 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Phone, PhoneOff } from "lucide-react";
+import EvidenceDossier from "./components/EvidenceDossier";
+import OutcomeModal from "./components/OutcomeModal";
+import SuspectPanel from "./components/SuspectPanel";
+import TranscriptFeed from "./components/TranscriptFeed";
+import { useDashboardSocket } from "./hooks/useDashboardSocket";
+import { useLocalVoice } from "./hooks/useLocalVoice";
+import { useTwilioCall } from "./hooks/useTwilioCall";
+import type {
+  CaseFile,
+  DashboardEvent,
+  HealthInfo,
+  SessionState,
+  TranscriptItem,
+  VoiceMode,
+} from "./types";
+
+function formatDuration(startedAt: number | null, endedAt: number | null, now: number): string {
+  if (!startedAt) return "00:00";
+  const end = endedAt ? endedAt * 1000 : now;
+  const total = Math.max(0, Math.floor((end - startedAt * 1000) / 1000));
+  const minutes = String(Math.floor(total / 60)).padStart(2, "0");
+  const seconds = String(total % 60).padStart(2, "0");
+  return `${minutes}:${seconds}`;
+}
+
+function playRing() {
+  const context = new AudioContext();
+  const oscillator = context.createOscillator();
+  const gain = context.createGain();
+  oscillator.type = "sine";
+  oscillator.frequency.value = 440;
+  gain.gain.value = 0.04;
+  oscillator.connect(gain);
+  gain.connect(context.destination);
+  oscillator.start();
+  window.setTimeout(() => {
+    oscillator.stop();
+    void context.close();
+  }, 700);
+}
+
+export default function App() {
+  const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [caseFile, setCaseFile] = useState<CaseFile | null>(null);
+  const [mode, setMode] = useState<VoiceMode>("local");
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [state, setState] = useState<SessionState | null>(null);
+  const [transcript, setTranscript] = useState<TranscriptItem[]>([]);
+  const [draft, setDraft] = useState("");
+  const [inCall, setInCall] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [now, setNow] = useState(Date.now());
+  const [outcome, setOutcome] = useState<"confessed" | "hung_up" | null>(null);
+  const [callStartedAt, setCallStartedAt] = useState<number | null>(null);
+  const playerHangup = useRef(false);
+
+  const localVoice = useLocalVoice();
+  const twilioCall = useTwilioCall();
+
+  useEffect(() => {
+    void fetch("/api/health")
+      .then((response) => response.json())
+      .then((payload: HealthInfo) => setHealth(payload))
+      .catch(() => setError("Backend is offline. Start FastAPI on port 8000."));
+    void fetch("/api/case")
+      .then((response) => response.json())
+      .then((payload: CaseFile) => setCaseFile(payload))
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const applyState = useCallback((next: SessionState) => {
+    setState(next);
+    setTranscript(
+      next.transcript.map((entry, index) => ({
+        id: `${entry.speaker}-${index}-${entry.text.slice(0, 12)}`,
+        speaker: entry.speaker,
+        text: entry.text,
+        contradictionClueId: entry.contradiction_clue_id || undefined,
+        contradictionNote: entry.contradiction_note || undefined,
+      })),
+    );
+    if (next.status === "confessed" || next.status === "hung_up") {
+      if (!playerHangup.current) {
+        setOutcome(next.status);
+      }
+      setInCall(false);
+    }
+  }, []);
+
+  const onDashboardEvent = useCallback(
+    (event: DashboardEvent) => {
+      if (event.type === "snapshot" && event.state) {
+        applyState(event.state);
+        return;
+      }
+      if (event.type === "state_update") {
+        setState((current) =>
+          current
+            ? {
+                ...current,
+                stress: event.stress ?? current.stress,
+                patience: event.patience ?? current.patience,
+                caught_clues: event.caught_clues ?? current.caught_clues,
+                presented_clues: event.presented_clues ?? current.presented_clues,
+                status: event.status ?? current.status,
+              }
+            : current,
+        );
+      }
+      if (event.type === "transcript" && event.speaker && event.text) {
+        setTranscript((current) => [
+          ...current,
+          {
+            id: `${event.speaker}-${current.length}-${event.text}`,
+            speaker: event.speaker!,
+            text: event.text!,
+          },
+        ]);
+      }
+      if (event.type === "contradiction" && event.note) {
+        setTranscript((current) => {
+          const next = [...current];
+          for (let index = next.length - 1; index >= 0; index -= 1) {
+            if (next[index].speaker === "suspect") {
+              next[index] = {
+                ...next[index],
+                contradictionClueId: event.clue_id,
+                contradictionNote: event.note,
+              };
+              break;
+            }
+          }
+          return next;
+        });
+      }
+      if (event.type === "call_ended" && event.outcome && !playerHangup.current) {
+        setOutcome(event.outcome);
+        setInCall(false);
+        localVoice.stopListening();
+        localVoice.stopSpeaking();
+        twilioCall.disconnect();
+        setState((current) =>
+          current
+            ? {
+                ...current,
+                status: event.outcome!,
+                outcome_summary: event.summary || current.outcome_summary,
+                ended_at: Date.now() / 1000,
+              }
+            : current,
+        );
+      }
+    },
+    [applyState, localVoice, twilioCall],
+  );
+
+  useDashboardSocket(sessionId, onDashboardEvent);
+
+  const resetDesk = useCallback(() => {
+    playerHangup.current = false;
+    localVoice.disconnect();
+    twilioCall.disconnect();
+    setSessionId(null);
+    setState(null);
+    setTranscript([]);
+    setDraft("");
+    setInCall(false);
+    setOutcome(null);
+    setError(null);
+    setBusy(false);
+    setCallStartedAt(null);
+  }, [localVoice, twilioCall]);
+
+  const startCall = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    playerHangup.current = false;
+    try {
+      playRing();
+      const response = await fetch("/api/sessions", { method: "POST" });
+      if (!response.ok) {
+        throw new Error("Could not open a new interrogation");
+      }
+      const payload = (await response.json()) as {
+        session_id: string;
+        case: CaseFile;
+        state: SessionState;
+      };
+      setCaseFile(payload.case);
+      setSessionId(payload.session_id);
+      applyState(payload.state);
+      setInCall(true);
+      setCallStartedAt(Date.now() / 1000);
+      await new Promise((resolve) => window.setTimeout(resolve, 250));
+      if (mode === "local") {
+        await localVoice.connect(payload.session_id);
+        localVoice.startListening();
+      } else {
+        await twilioCall.connect(payload.session_id);
+      }
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Call failed");
+      setInCall(false);
+    } finally {
+      setBusy(false);
+    }
+  }, [applyState, localVoice, mode, twilioCall]);
+
+  const hangUp = useCallback(() => {
+    playerHangup.current = true;
+    if (mode === "local") {
+      localVoice.send({ type: "hang_up" });
+      localVoice.disconnect();
+    } else {
+      twilioCall.disconnect();
+    }
+    setInCall(false);
+  }, [localVoice, mode, twilioCall]);
+
+  const attachLatest = useCallback(async () => {
+    setError(null);
+    try {
+      const response = await fetch("/api/sessions/latest");
+      if (!response.ok) {
+        throw new Error("No live inbound call yet");
+      }
+      const payload = (await response.json()) as {
+        session_id: string;
+        case: CaseFile;
+        state: SessionState;
+      };
+      setCaseFile(payload.case);
+      setSessionId(payload.session_id);
+      applyState(payload.state);
+      setInCall(payload.state.status === "active");
+      setCallStartedAt(payload.state.started_at);
+      setMode("twilio");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not attach the live call");
+    }
+  }, [applyState]);
+
+  const sendDraft = useCallback(() => {
+    const text = draft.trim();
+    if (!text || !inCall || mode !== "local") return;
+    localVoice.stopSpeaking();
+    localVoice.send({ type: "user_utterance", text });
+    setDraft("");
+  }, [draft, inCall, localVoice, mode]);
+
+  const presentClue = useCallback(
+    (clueId: string) => {
+      if (!inCall || !sessionId) return;
+      if (mode === "local") {
+        localVoice.stopSpeaking();
+        localVoice.send({ type: "present_evidence", clue_id: clueId });
+        return;
+      }
+      void fetch(`/api/sessions/${sessionId}/present`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clue_id: clueId }),
+      }).catch(() => setError("Could not present that clue on the live call."));
+    },
+    [inCall, localVoice, mode, sessionId],
+  );
+
+  const durationLabel = useMemo(
+    () => formatDuration(callStartedAt ?? state?.started_at ?? null, state?.ended_at ?? null, now),
+    [callStartedAt, now, state],
+  );
+
+  const suspect = caseFile?.suspect;
+
+  return (
+    <div className="relative flex h-screen flex-col overflow-hidden text-paper">
+      <header className="flex flex-col gap-3 border-b border-line bg-panel px-4 py-3 lg:flex-row lg:items-center lg:justify-between">
+        <div>
+          <p className="font-mono text-[11px] tracking-[0.3em] text-amber">ALIBI DESK</p>
+          <h1 className="text-lg">{caseFile?.title ?? "Case #01: The Midnight Gallery Theft"}</h1>
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex border border-line font-mono text-[11px] uppercase tracking-[0.16em]">
+            <button
+              type="button"
+              className={`px-3 py-2 ${mode === "local" ? "bg-amber/15 text-amber" : "text-mute"}`}
+              onClick={() => !inCall && setMode("local")}
+            >
+              Local Mic
+            </button>
+            <button
+              type="button"
+              disabled={!health?.twilio}
+              className={`px-3 py-2 ${mode === "twilio" ? "bg-amber/15 text-amber" : "text-mute"} disabled:opacity-35`}
+              onClick={() => !inCall && health?.twilio && setMode("twilio")}
+              title={health?.twilio ? "Browser call via Twilio" : "Twilio is not configured yet"}
+            >
+              Twilio Call
+            </button>
+          </div>
+          <div className="font-mono text-sm text-amber">{durationLabel}</div>
+          {health?.phone_number ? (
+            <div className="font-mono text-[11px] text-mute">{health.phone_number}</div>
+          ) : null}
+          {mode === "twilio" ? (
+            <button
+              type="button"
+              onClick={() => void attachLatest()}
+              className="border border-line px-3 py-2 font-mono text-[11px] uppercase tracking-[0.16em] text-mute"
+            >
+              Attach Live Call
+            </button>
+          ) : null}
+          {inCall ? (
+            <button
+              type="button"
+              onClick={hangUp}
+              className="flex items-center gap-2 border border-blood px-4 py-2 font-mono text-xs uppercase tracking-[0.16em] text-blood"
+            >
+              <PhoneOff size={14} />
+              Hang Up
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void startCall()}
+              className="flex items-center gap-2 border border-amber px-4 py-2 font-mono text-xs uppercase tracking-[0.16em] text-amber disabled:opacity-40"
+            >
+              <Phone size={14} />
+              Call Suspect
+            </button>
+          )}
+        </div>
+      </header>
+
+      {error ? (
+        <div className="border-b border-blood/40 bg-blood/10 px-5 py-2 font-mono text-xs text-blood">
+          {error}
+        </div>
+      ) : null}
+      {!health?.gemini ? (
+        <div className="border-b border-amber/30 bg-amber/10 px-5 py-2 font-mono text-xs text-amber">
+          GEMINI_API_KEY is missing. The desk can open, but Marcus cannot answer yet.
+        </div>
+      ) : null}
+
+      <main className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto lg:grid-cols-[260px_minmax(0,1fr)_300px] lg:overflow-hidden">
+        <SuspectPanel
+          name={suspect?.name ?? "Marcus Vance"}
+          role={suspect?.role ?? "Night curator"}
+          initials={suspect?.initials ?? "MV"}
+          stress={state?.stress ?? 15}
+          patience={state?.patience ?? 100}
+          liesCaught={state?.caught_clues.length ?? 0}
+          speaking={mode === "local" ? localVoice.speaking : twilioCall.connected}
+          status={state?.status ?? "active"}
+        />
+        <TranscriptFeed
+          items={transcript}
+          showComposer={mode === "local"}
+          draft={draft}
+          disabled={!inCall}
+          onDraftChange={setDraft}
+          onSend={sendDraft}
+        />
+        <EvidenceDossier
+          clues={caseFile?.clues ?? []}
+          caught={state?.caught_clues ?? []}
+          presented={state?.presented_clues ?? []}
+          canPresent={inCall}
+          onPresent={presentClue}
+        />
+      </main>
+
+      {outcome ? (
+        <OutcomeModal
+          outcome={outcome}
+          summary={state?.outcome_summary || "The interrogation has ended."}
+          liesCaught={state?.caught_clues.length ?? 0}
+          durationLabel={durationLabel}
+          onReplay={resetDesk}
+        />
+      ) : null}
+    </div>
+  );
+}
