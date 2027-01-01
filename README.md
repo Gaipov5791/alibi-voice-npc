@@ -36,7 +36,7 @@ On Twilio calls, ConversationRelay handles speech recognition and synthesis. Gem
 
 In local mode, the browser microphone captures the detective's speech, and Marcus's voice is generated server-side with edge-tts through `POST /api/tts`. The optional `TTS_VOICE` variable changes the default voice `en-US-GuyNeural`.
 
-Interruption works as follows. Local mode stops the current spoken reply when the browser detects that the detective has started talking. On Twilio calls, ConversationRelay is marked interruptible. When the caller barges in, Twilio sends an `interrupt` event with the words heard so far. The server records that Marcus was cut off, drops the in-flight reply, and the dashboard transcript shows `[interrupted]`.
+Interruption works as follows. Local mode stops the current spoken reply when the browser detects that the detective has started talking. On Twilio calls, ConversationRelay is marked interruptible. When the caller barges in, Twilio sends an `interrupt` event with the words heard so far. The server records in the conversation history how much of the reply the caller heard, and the dashboard transcript shows `[interrupted]`.
 
 One engine drives both local testing and Twilio calls. Session state lives in memory.
 
