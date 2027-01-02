@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -23,6 +24,11 @@ CONFESSION_LINE = (
 )
 HANGUP_LINE = "That's enough. I'm done talking. Don't call me again."
 MAX_TOOL_ROUNDS = 6
+GENERATE_ATTEMPTS = 3
+GENERATE_BACKOFF_SECONDS = (1, 2, 4)
+TRANSIENT_HTTP_CODES = {429, 500, 503}
+TRANSIENT_STATUSES = {"UNAVAILABLE", "RESOURCE_EXHAUSTED"}
+EventEmitter = Callable[[list[dict[str, Any]]], Awaitable[None]]
 FALLBACK_LINES = {
     0: "I was at the reception desk. I never left.",
     1: "I already told you. Someone else could have done that. I never left the desk.",
@@ -225,7 +231,8 @@ Speech rules:
 Behavior rules:
 - Follow the defense stage for the number of clues caught.
 - Never volunteer information the detective has not confronted you with.
-- If the detective confronts you with a matching clue, call register_contradiction.
+- Presented dossier clues are already registered by the server. React to that evidence.
+- If the detective confronts you with a matching clue that is not already caught, call register_contradiction.
 - After each detective turn, call update_suspect_state when the pressure changes.
 - Confess and call end_interrogation with outcome confessed only when all 3 clues are caught.
 - Stress alone is never a reason to confess.
@@ -359,21 +366,13 @@ def _execute_tool(
         if clue_id not in VALID_CLUES:
             return {"ok": False, "error": "Unknown clue_id"}
         already = clue_id in session.caught_clues
-        if not already:
-            session.caught_clues.append(clue_id)
-            session.stress = clamp(session.stress + 20)
-        note = (
-            f"{args.get('suspect_lie') or 'Alibi conflict'} — "
-            f"{args.get('evidence_matched') or clue_id}"
+        apply_caught_clue(
+            session,
+            clue_id,
+            suspect_lie=str(args.get("suspect_lie") or "Alibi conflict"),
+            evidence_matched=str(args.get("evidence_matched") or clue_id),
+            events=events,
         )
-        if session.transcript:
-            for entry in reversed(session.transcript):
-                if entry.speaker == "suspect":
-                    entry.contradiction_clue_id = clue_id
-                    entry.contradiction_note = note
-                    break
-        events.append({"type": "contradiction", "clue_id": clue_id, "note": note})
-        events.append(_state_event(session))
         return {
             "ok": True,
             "already_caught": already,
@@ -396,10 +395,36 @@ def _execute_tool(
     return {"ok": False, "error": f"Unknown tool {name}"}
 
 
-def _generate(session: InterrogationSession) -> Any:
+def apply_caught_clue(
+    session: InterrogationSession,
+    clue_id: str,
+    suspect_lie: str,
+    evidence_matched: str,
+    events: list[dict[str, Any]],
+) -> bool:
+    if clue_id not in VALID_CLUES:
+        return False
+    already = clue_id in session.caught_clues
+    note = f"{suspect_lie or 'Alibi conflict'} — {evidence_matched or clue_id}"
+    if session.transcript:
+        for entry in reversed(session.transcript):
+            if entry.speaker == "suspect":
+                entry.contradiction_clue_id = clue_id
+                entry.contradiction_note = note
+                break
+    if already:
+        return False
+    session.caught_clues.append(clue_id)
+    session.stress = clamp(session.stress + 20)
+    events.append({"type": "contradiction", "clue_id": clue_id, "note": note})
+    events.append(_state_event(session))
+    return True
+
+
+def _generate(session: InterrogationSession, model: str | None = None) -> Any:
     client = _gemini_client()
     return client.models.generate_content(
-        model=config.GEMINI_MODEL,
+        model=model or config.GEMINI_MODEL,
         contents=_history_to_contents(session.history),
         config=types.GenerateContentConfig(
             system_instruction=build_system_prompt(session),
@@ -409,6 +434,60 @@ def _generate(session: InterrogationSession) -> Any:
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         ),
     )
+
+
+def _error_code(exc: BaseException) -> int | None:
+    for attr in ("code", "status_code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.isdigit():
+            return int(value)
+    return None
+
+
+def _is_transient_error(exc: BaseException) -> bool:
+    code = _error_code(exc)
+    status = str(getattr(exc, "status", "") or "").upper()
+    text = f"{code or ''} {status} {exc}".upper()
+    if code in TRANSIENT_HTTP_CODES:
+        return True
+    if status in TRANSIENT_STATUSES:
+        return True
+    return any(marker in text for marker in ("429", "500", "503", "UNAVAILABLE", "RESOURCE_EXHAUSTED"))
+
+
+async def _generate_with_retries(session: InterrogationSession) -> Any:
+    last_error: Exception | None = None
+    for attempt in range(1, GENERATE_ATTEMPTS + 1):
+        try:
+            return await asyncio.to_thread(_generate, session, config.GEMINI_MODEL)
+        except Exception as exc:
+            last_error = exc
+            logger.warning(
+                "Gemini generate failed (attempt %s/%s, model %s): %s",
+                attempt,
+                GENERATE_ATTEMPTS,
+                config.GEMINI_MODEL,
+                exc,
+            )
+            if not _is_transient_error(exc):
+                break
+            await asyncio.sleep(GENERATE_BACKOFF_SECONDS[attempt - 1])
+
+    fallback_model = config.GEMINI_FALLBACK_MODEL
+    try:
+        return await asyncio.to_thread(_generate, session, fallback_model)
+    except Exception as exc:
+        last_error = exc
+        logger.warning(
+            "Gemini fallback model %s failed: %s",
+            fallback_model,
+            exc,
+        )
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("Gemini generate failed")
 
 
 def _function_calls_from_response(response: Any) -> list[Any]:
@@ -452,7 +531,7 @@ async def run_turn(
         for _ in range(MAX_TOOL_ROUNDS):
             if session.generation_id != generation_id:
                 return "", events
-            response = await asyncio.to_thread(_generate, session)
+            response = await _generate_with_retries(session)
             if session.generation_id != generation_id:
                 return "", events
 
@@ -485,12 +564,12 @@ async def run_turn(
 
             reply = sanitize_speech(getattr(response, "text", None) or "")
             break
-    except Exception:
+    except Exception as exc:
         if not config.GEMINI_API_KEY:
             reply = "The line is dead. The station never patched this call through."
         else:
-            logger.exception("Gemini turn failed")
-            reply = "The line crackles. Give me a second and ask that again."
+            logger.warning("Gemini turn failed after retries: %s", exc)
+            reply = fallback_line(session)
 
     forced = apply_server_rules(session)
     if forced == "confessed" and "took" not in reply.lower() and "confess" not in reply.lower():
@@ -523,16 +602,40 @@ async def present_evidence(
     session: InterrogationSession,
     clue_id: str,
     generation_id: int,
+    emit: EventEmitter | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     clue = clue_by_id(clue_id)
     if clue is None:
         return "", [{"type": "error", "message": "Unknown clue"}]
+    if session.status != "active":
+        return "", []
+
+    early_events: list[dict[str, Any]] = []
+    if not session.call_started:
+        _, start_events = start_call(session)
+        early_events.extend(start_events)
+
     if clue_id not in session.presented_clues:
         session.presented_clues.append(clue_id)
-    line = (
-        f"I'm presenting evidence: {clue['title']}. {clue['detail']}"
+
+    newly_caught = apply_caught_clue(
+        session,
+        clue_id,
+        suspect_lie="Alibi conflict",
+        evidence_matched=str(clue.get("detail") or clue_id),
+        events=early_events,
     )
-    return await run_turn(session, line, generation_id)
+    if not newly_caught:
+        early_events.append(_state_event(session))
+
+    if emit and early_events:
+        await emit(early_events)
+
+    line = f"I'm presenting evidence: {clue['title']}. {clue['detail']}"
+    reply, turn_events = await run_turn(session, line, generation_id)
+    if emit:
+        return reply, turn_events
+    return reply, early_events + turn_events
 
 
 def note_interrupt(session: InterrogationSession, heard_text: str) -> None:

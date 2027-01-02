@@ -12,7 +12,7 @@ At 23:15, a rare painting, The Blue Harbor, vanished from Harbor & Vale Gallery.
 
 1. Click Call Suspect and ask Marcus questions out loud, or type them in the text field.
 2. Click Present to confront him with each of the three pieces of evidence.
-3. Marcus confesses when all three contradictions are caught or his stress reaches 85. If his patience reaches 0, he hangs up.
+3. Catch all three contradictions with the evidence. Marcus confesses only after all three are caught. Stress changes how he behaves. If his patience reaches 0, he hangs up.
 
 The game is for people who enjoy detective stories and interactive narrative games.
 
@@ -32,7 +32,7 @@ Twilio PSTN / Voice SDK ------>  ConversationRelay --WS--> Gemini engine
 
 Incoming phone calls arrive at `POST /twilio/incoming`. Browser calls from the Twilio Voice SDK arrive at `POST /twilio/voice`. Both handlers return TwiML that connects Twilio ConversationRelay to `/ws/twilio/{session_id}`.
 
-On Twilio calls, ConversationRelay handles speech recognition and synthesis. Gemini 2.5 Flash generates Marcus's replies and uses function calling to update stress, patience, and caught clues. The React dashboard receives live updates over `/ws/dashboard/{session_id}`.
+On Twilio calls, ConversationRelay handles speech recognition and synthesis. Gemini 2.5 Flash generates Marcus's replies and uses function calling to update stress and patience. Presenting a dossier clue registers that contradiction on the server immediately, even if the model call fails. The React dashboard receives live updates over `/ws/dashboard/{session_id}`.
 
 In local mode, the browser microphone captures the detective's speech, and Marcus's voice is generated server-side with edge-tts through `POST /api/tts`. The optional `TTS_VOICE` variable changes the default voice `en-US-GuyNeural`.
 
@@ -93,7 +93,7 @@ Once Twilio is configured, a caller can dial the Twilio number. On the desk, swi
 
 The server, not only the model, closes the call:
 
-- confession if all 3 clues are caught or stress reaches 85
+- confession only after all 3 clues are caught
 - hang-up if patience reaches 0
 - hang-up if the detective ends the call from the desk; the dialog shows CALL ENDED
 

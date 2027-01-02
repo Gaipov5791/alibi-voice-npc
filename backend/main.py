@@ -272,7 +272,13 @@ async def present_clue(session_id: str, payload: dict[str, str], request: Reques
     async with session_lock(session_id):
         session.generation_id += 1
         generation_id = session.generation_id
-        reply, events = await engine.present_evidence(session, clue_id, generation_id)
+
+        async def emit(events: list[dict[str, Any]]) -> None:
+            await broadcast(session_id, events)
+
+        reply, events = await engine.present_evidence(
+            session, clue_id, generation_id, emit=emit
+        )
         await broadcast(session_id, events)
         socket = twilio_sockets.get(session_id)
         if socket and reply:
@@ -390,10 +396,15 @@ async def local_ws(websocket: WebSocket, session_id: str) -> None:
                 if msg_type == "present_evidence":
                     session.generation_id += 1
                     generation_id = session.generation_id
+
+                    async def emit_local(events: list[dict[str, Any]]) -> None:
+                        await broadcast(session_id, events)
+
                     reply, events = await engine.present_evidence(
                         session,
                         str(message.get("clue_id") or ""),
                         generation_id,
+                        emit=emit_local,
                     )
                     await broadcast(session_id, events)
                     if reply:

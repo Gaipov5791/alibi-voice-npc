@@ -25,7 +25,7 @@ export default function CaseBriefing({
         </p>
         <p>
           <span className="font-mono text-sm uppercase tracking-[0.14em] text-mute">Goal. </span>
-          Catch 3 contradictions with the evidence, or raise his stress to 85. If patience reaches 0, he hangs up.
+          Catch all 3 contradictions with the evidence. Marcus confesses only after those three are caught. Stress changes how he behaves. If patience reaches 0, he hangs up.
         </p>
       </div>
     </section>
