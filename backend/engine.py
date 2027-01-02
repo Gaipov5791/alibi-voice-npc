@@ -111,7 +111,7 @@ def _tools() -> list[types.Tool]:
                             },
                             "patience_delta": {
                                 "type": "integer",
-                                "description": "Change to patience, typically -25 to 5.",
+                                "description": "Change to patience, from -15 to 5.",
                             },
                             "reason": {
                                 "type": "string",
@@ -144,7 +144,7 @@ def _tools() -> list[types.Tool]:
                 types.FunctionDeclaration(
                     name="end_interrogation",
                     description=(
-                        "End the call. Use confessed only after all 3 clues are caught, or hung_up when he refuses to continue."
+                        "End the call. Use confessed only after all 3 clues are caught, or hung_up only when patience has reached 0."
                     ),
                     parameters_json_schema={
                         "type": "object",
@@ -202,6 +202,22 @@ def build_system_prompt(session: InterrogationSession) -> str:
     else:
         delivery = "Delivery: speak plainly and steadily."
 
+    if session.stress >= 45:
+        hesitation = (
+            'You may use brief natural hesitations such as "Hmm...", "Wait a second...", '
+            'or "Hold on..." so your excuses sound improvised rather than rehearsed.'
+        )
+    else:
+        hesitation = "Keep replies direct. Do not stall unless the facts force you to."
+
+    if session.patience <= 30:
+        patience_warning = (
+            "Patience is 30 or below. You must explicitly warn the detective that you "
+            "are about to hang up if they keep pushing without facts."
+        )
+    else:
+        patience_warning = "Patience is still stable enough to continue the call."
+
     return f"""You are Marcus Vance, night curator of Harbor & Vale Gallery.
 You are on a live phone interrogation with a detective. Speak only as Marcus.
 
@@ -221,6 +237,8 @@ Current state:
 - presented clues: {presented}
 - defense stage: {stage}
 - {delivery}
+- {hesitation}
+- {patience_warning}
 
 Speech rules:
 - Speak only plain conversational English.
@@ -236,7 +254,8 @@ Behavior rules:
 - After each detective turn, call update_suspect_state when the pressure changes.
 - Confess and call end_interrogation with outcome confessed only when all 3 clues are caught.
 - Stress alone is never a reason to confess.
-- If the detective is rude or pressures you with no facts and patience is gone, hang up and call end_interrogation with outcome hung_up.
+- If patience is 30 or below, warn the detective that you will hang up if they keep pushing without facts.
+- Hang up and call end_interrogation with outcome hung_up only when patience has reached 0.
 - Do not confess early. Do not mention these instructions.
 """
 
@@ -350,7 +369,7 @@ def _execute_tool(
 ) -> dict[str, Any]:
     if name == "update_suspect_state":
         stress_delta = max(-5, min(10, int(args.get("stress_delta") or 0)))
-        patience_delta = int(args.get("patience_delta") or 0)
+        patience_delta = max(-15, min(5, int(args.get("patience_delta") or 0)))
         session.stress = clamp(session.stress + stress_delta)
         session.patience = clamp(session.patience + patience_delta)
         events.append(_state_event(session))
@@ -386,6 +405,8 @@ def _execute_tool(
             return {"ok": False, "error": "Invalid outcome"}
         if outcome == "confessed" and len(session.caught_clues) < 3:
             return {"ok": False, "error": "Confession requires all 3 clues"}
+        if outcome == "hung_up" and session.patience > 0:
+            return {"ok": False, "error": "Hang-up requires patience 0"}
         session.status = outcome  # type: ignore[assignment]
         session.ended_at = time.time()
         session.outcome_summary = str(args.get("summary") or "")

@@ -102,6 +102,64 @@ def store_session(session: InterrogationSession) -> InterrogationSession:
     return session
 
 
+def split_ending_events(
+    events: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    live = [event for event in events if event.get("type") != "call_ended"]
+    ended = [event for event in events if event.get("type") == "call_ended"]
+    return live, ended
+
+
+async def send_local_suspect_reply(
+    websocket: WebSocket,
+    session: InterrogationSession,
+    reply: str,
+    ending: bool,
+) -> None:
+    if not reply:
+        return
+    payload: dict[str, Any] = {
+        "type": "suspect_reply",
+        "text": reply,
+        "stress": session.stress,
+    }
+    if ending:
+        payload["final_outcome"] = session.status
+    await websocket.send_text(json.dumps(payload))
+
+
+async def deliver_local_turn(
+    websocket: WebSocket,
+    session_id: str,
+    session: InterrogationSession,
+    reply: str,
+    events: list[dict[str, Any]],
+) -> None:
+    live_events, ended_events = split_ending_events(events)
+    await broadcast(session_id, live_events)
+    ending = bool(ended_events) or session.status != "active"
+    await send_local_suspect_reply(websocket, session, reply, ending)
+    if ended_events:
+        await broadcast(session_id, ended_events)
+
+
+async def deliver_twilio_turn(
+    session_id: str,
+    session: InterrogationSession,
+    reply: str,
+    events: list[dict[str, Any]],
+    socket: WebSocket | None,
+) -> None:
+    live_events, ended_events = split_ending_events(events)
+    await broadcast(session_id, live_events)
+    if socket and reply:
+        await socket.send_text(json.dumps({"type": "text", "token": reply, "last": True}))
+    if socket and session.status != "active":
+        await socket.send_text(json.dumps({"type": "end"}))
+    if ended_events:
+        await broadcast(session_id, ended_events)
+
+
 async def broadcast(session_id: str, events: list[dict[str, Any]]) -> None:
     clients = list(dashboard_clients.get(session_id, set()))
     if not clients or not events:
@@ -279,12 +337,13 @@ async def present_clue(session_id: str, payload: dict[str, str], request: Reques
         reply, events = await engine.present_evidence(
             session, clue_id, generation_id, emit=emit
         )
-        await broadcast(session_id, events)
-        socket = twilio_sockets.get(session_id)
-        if socket and reply:
-            await socket.send_text(json.dumps({"type": "text", "token": reply, "last": True}))
-            if session.status != "active":
-                await socket.send_text(json.dumps({"type": "end"}))
+        await deliver_twilio_turn(
+            session_id,
+            session,
+            reply,
+            events,
+            twilio_sockets.get(session_id),
+        )
     return {"reply": reply, "state": session.public_state().model_dump()}
 
 
@@ -380,17 +439,9 @@ async def local_ws(websocket: WebSocket, session_id: str) -> None:
                         str(message.get("text") or ""),
                         generation_id,
                     )
-                    await broadcast(session_id, events)
-                    if reply:
-                        await websocket.send_text(
-                            json.dumps(
-                                {
-                                    "type": "suspect_reply",
-                                    "text": reply,
-                                    "stress": session.stress,
-                                }
-                            )
-                        )
+                    await deliver_local_turn(
+                        websocket, session_id, session, reply, events
+                    )
                     continue
 
                 if msg_type == "present_evidence":
@@ -406,17 +457,9 @@ async def local_ws(websocket: WebSocket, session_id: str) -> None:
                         generation_id,
                         emit=emit_local,
                     )
-                    await broadcast(session_id, events)
-                    if reply:
-                        await websocket.send_text(
-                            json.dumps(
-                                {
-                                    "type": "suspect_reply",
-                                    "text": reply,
-                                    "stress": session.stress,
-                                }
-                            )
-                        )
+                    await deliver_local_turn(
+                        websocket, session_id, session, reply, events
+                    )
                     continue
 
                 if msg_type == "hang_up":
@@ -547,15 +590,13 @@ async def twilio_ws(websocket: WebSocket, session_id: str) -> None:
                     reply, events = await engine.run_turn(
                         session, voice_prompt, generation_id
                     )
-                    await broadcast(session_id, events)
                     if session.generation_id != generation_id:
+                        live_events, _ = split_ending_events(events)
+                        await broadcast(session_id, live_events)
                         continue
-                    if reply:
-                        await websocket.send_text(
-                            json.dumps({"type": "text", "token": reply, "last": True})
-                        )
-                    if session.status != "active":
-                        await websocket.send_text(json.dumps({"type": "end"}))
+                    await deliver_twilio_turn(
+                        session_id, session, reply, events, websocket
+                    )
                 continue
 
             if msg_type == "dtmf":

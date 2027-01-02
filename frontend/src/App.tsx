@@ -42,6 +42,55 @@ function playRing() {
   }, 700);
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+function playDisconnectSound(): Promise<void> {
+  return new Promise((resolve) => {
+    const context = new AudioContext();
+    const startedAt = context.currentTime;
+
+    const click = context.createOscillator();
+    const clickGain = context.createGain();
+    click.type = "square";
+    click.frequency.value = 190;
+    clickGain.gain.setValueAtTime(0.07, startedAt);
+    clickGain.gain.exponentialRampToValueAtTime(0.001, startedAt + 0.045);
+    click.connect(clickGain);
+    clickGain.connect(context.destination);
+    click.start(startedAt);
+    click.stop(startedAt + 0.05);
+
+    const beepDuration = 0.16;
+    const beepGap = 0.11;
+    let beepAt = startedAt + 0.09;
+    for (let index = 0; index < 3; index += 1) {
+      for (const frequency of [480, 620]) {
+        const oscillator = context.createOscillator();
+        const gain = context.createGain();
+        oscillator.type = "sine";
+        oscillator.frequency.value = frequency;
+        gain.gain.setValueAtTime(0.045, beepAt);
+        gain.gain.setValueAtTime(0.045, beepAt + beepDuration - 0.02);
+        gain.gain.linearRampToValueAtTime(0.0001, beepAt + beepDuration);
+        oscillator.connect(gain);
+        gain.connect(context.destination);
+        oscillator.start(beepAt);
+        oscillator.stop(beepAt + beepDuration);
+      }
+      beepAt += beepDuration + beepGap;
+    }
+
+    window.setTimeout(() => {
+      void context.close();
+      resolve();
+    }, Math.ceil((beepAt - startedAt) * 1000) + 40);
+  });
+}
+
 export default function App() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [caseFile, setCaseFile] = useState<CaseFile | null>(null);
@@ -60,9 +109,17 @@ export default function App() {
   const [dashboardSecret, setDashboardSecret] = useState("");
   const [attachedInbound, setAttachedInbound] = useState(false);
   const playerHangup = useRef(false);
+  const holdingOutcome = useRef(false);
+  const finishGeneration = useRef(0);
 
   const localVoice = useLocalVoice();
   const twilioCall = useTwilioCall();
+  const localVoiceRef = useRef(localVoice);
+  const twilioCallRef = useRef(twilioCall);
+  const modeRef = useRef(mode);
+  localVoiceRef.current = localVoice;
+  twilioCallRef.current = twilioCall;
+  modeRef.current = mode;
 
   useEffect(() => {
     localVoice.setStress(state?.stress ?? 15);
@@ -97,7 +154,7 @@ export default function App() {
       })),
     );
     if (next.status === "confessed" || next.status === "hung_up") {
-      if (!playerHangup.current) {
+      if (!playerHangup.current && !holdingOutcome.current) {
         setOutcome(next.status);
       }
       setInCall(false);
@@ -151,30 +208,74 @@ export default function App() {
         });
       }
       if (event.type === "call_ended" && event.outcome && !playerHangup.current) {
-        setOutcome(event.outcome);
+        if (holdingOutcome.current) {
+          return;
+        }
+        holdingOutcome.current = true;
+        const generation = finishGeneration.current;
+        const nextOutcome = event.outcome;
+        localVoiceRef.current.stopListening();
+        localVoiceRef.current.protectFinalReply();
         setInCall(false);
-        localVoice.stopListening();
-        localVoice.stopSpeaking();
-        twilioCall.disconnect();
         setState((current) =>
           current
             ? {
                 ...current,
-                status: event.outcome!,
+                status: nextOutcome,
                 outcome_summary: event.summary || current.outcome_summary,
                 ended_at: Date.now() / 1000,
               }
             : current,
         );
+        void (async () => {
+          const fallback = window.setTimeout(() => {
+            if (generation === finishGeneration.current) {
+              setOutcome(nextOutcome);
+            }
+          }, 22000);
+          try {
+            if (modeRef.current === "local") {
+              await localVoiceRef.current.waitForFinalReply();
+            } else {
+              const started = Date.now();
+              while (twilioCallRef.current.connected && Date.now() - started < 15000) {
+                await sleep(80);
+              }
+              if (generation !== finishGeneration.current) {
+                return;
+              }
+            }
+            if (generation !== finishGeneration.current) {
+              return;
+            }
+            if (nextOutcome === "hung_up") {
+              await playDisconnectSound();
+              await sleep(500);
+            } else {
+              await sleep(800);
+            }
+            if (generation === finishGeneration.current) {
+              setOutcome(nextOutcome);
+            }
+          } catch {
+            if (generation === finishGeneration.current) {
+              setOutcome(nextOutcome);
+            }
+          } finally {
+            window.clearTimeout(fallback);
+          }
+        })();
       }
     },
-    [applyState, localVoice, twilioCall],
+    [applyState],
   );
 
   useDashboardSocket(sessionId, onDashboardEvent, attachedInbound ? dashboardSecret : null);
 
   const resetDesk = useCallback(() => {
     playerHangup.current = false;
+    holdingOutcome.current = false;
+    finishGeneration.current += 1;
     localVoice.disconnect();
     twilioCall.disconnect();
     setSessionId(null);
@@ -194,6 +295,8 @@ export default function App() {
     setBusy(true);
     setError(null);
     playerHangup.current = false;
+    holdingOutcome.current = false;
+    finishGeneration.current += 1;
     setPlayerEndedCall(false);
     setAttachedInbound(false);
     try {
@@ -230,6 +333,8 @@ export default function App() {
 
   const hangUp = useCallback(() => {
     playerHangup.current = true;
+    holdingOutcome.current = false;
+    finishGeneration.current += 1;
     if (mode === "local") {
       localVoice.send({ type: "hang_up" });
       localVoice.disconnect();
